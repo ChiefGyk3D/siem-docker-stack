@@ -1,0 +1,266 @@
+"""Guards for issue #225 stage S1: scripts/wazuh-alert-export.sh, a read-only export of Wazuh alert counts.
+
+The script runs against a fake curl and a fake doppler placed first on PATH in a scratch directory;
+it is never pointed at a real network. The fakes record what the script gave them (curl's argv and
+stdin) so the tests can prove the token reaches curl only on stdin and never reaches the output or
+the exported file. WZ_SCRIPT_UNDER_TEST points the same tests at a mutated copy, to prove a guard bites.
+"""
+import json
+import os
+import stat
+import subprocess
+
+import pytest
+
+from conftest import REPO_ROOT
+
+SCRIPT = os.environ.get("WZ_SCRIPT_UNDER_TEST") or str(REPO_ROOT / "scripts" / "wazuh-alert-export.sh")
+TOKEN = "glsa_FAKEtokenValue0123456789"
+BASE = "http://grafana.invalid:3000"
+
+FAKE_CURL = r'''#!/usr/bin/env bash
+printf '%s\n' "$@" > "$FAKE_DIR/curl.argv"
+cat > "$FAKE_DIR/curl.stdin"
+env > "$FAKE_DIR/curl.env"
+if [ -n "${FAKE_CURL_EXIT:-}" ]; then echo "curl: (28) timed out" >&2; exit "$FAKE_CURL_EXIT"; fi
+cat "$FAKE_DIR/body.json"
+printf '\n%s' "${FAKE_CURL_CODE:-200}"
+'''
+FAKE_DOPPLER = r'''#!/usr/bin/env bash
+printf '%s\n' "$@" > "$FAKE_DIR/doppler.argv"
+if [ -n "${FAKE_DOPPLER_FAIL:-}" ]; then echo "not logged in" >&2; exit 1; fi
+cat "$FAKE_DIR/token.txt"
+'''
+FIELDS = ("rule.id", "rule.description", "rule.level", "agent.name", "Count")
+
+
+def answer(rows, fields=FIELDS):
+    """rows: list of (rule_id, description, level, agent, count)."""
+    cols = [[r[i] for r in rows] for i in range(5)]
+    return {"results": {"A": {"status": 200, "frames": [
+        {"schema": {"fields": [{"name": n} for n in fields]}, "data": {"values": cols}}]}}}
+
+
+GOOD = [("5710", "sshd: attempt to login using a non-existent user", 5, "web01", 120),
+        ("5710", "sshd: attempt to login using a non-existent user", 5, "db01", 30),
+        ("550", "Integrity checksum changed.", 7, "web01", 9),
+        ("504", "Agent disconnected.", 3, "db01", 2)]
+
+
+@pytest.fixture
+def env(tmp_path):
+    d = tmp_path / "fake"
+    d.mkdir()
+    for name, body in (("curl", FAKE_CURL), ("doppler", FAKE_DOPPLER)):
+        p = d / name
+        p.write_text(body)
+        p.chmod(p.stat().st_mode | stat.S_IXUSR)
+    (d / "token.txt").write_text(TOKEN)
+    out = tmp_path / "out"
+    e = dict(os.environ)
+    e.update(PATH=f"{d}:{os.environ['PATH']}", FAKE_DIR=str(d), GRAFANA_BASE_URL=BASE,
+             WAZUH_EXPORT_ALLOW_HTTP="1", WAZUH_DS_UID="wazuh-ds", WAZUH_EXPORT_DIR=str(out))
+    for k in ("FAKE_CURL_EXIT", "FAKE_CURL_CODE", "FAKE_DOPPLER_FAIL"):
+        e.pop(k, None)
+    return e, d, out
+
+
+def run(env, body=None, args=(), **extra):
+    e, d, _ = env
+    if body is not None:
+        (d / "body.json").write_text(body if isinstance(body, str) else json.dumps(body))
+    if "FAKE_TOKEN" in extra:
+        (d / "token.txt").write_text(extra.pop("FAKE_TOKEN"))
+    e = {**e, **extra}
+    for k in [k for k, v in e.items() if v is None]:
+        del e[k]
+    return subprocess.run(["bash", *args, SCRIPT], capture_output=True, text=True, env=e,
+                          stdin=subprocess.DEVNULL, timeout=60, check=False)
+
+
+def exported(out):
+    files = list(out.glob("*/alert-counts.json")) if out.exists() else []
+    return files[0] if len(files) == 1 else None
+
+
+def test_happy_path_prints_counts_and_writes_private_file(env):
+    r = run(env, answer(GOOD))
+    assert r.returncode == 0, r.stderr
+    out = r.stdout
+    assert "alerts: 161" in out and "rules: 3" in out and "agents: 2" in out
+    assert "5710" in out and "Integrity checksum changed." in out and "504" in out
+    f = exported(env[2])
+    assert f is not None
+    assert stat.S_IMODE(f.stat().st_mode) == 0o600 and stat.S_IMODE(f.parent.stat().st_mode) == 0o700
+    data = json.loads(f.read_text())
+    assert len(data["rows"]) == 4 and data["total"] == 161 and data["window_days"] == 30
+    assert {"rule_id", "description", "level", "agent", "count"} <= set(data["rows"][0])
+    assert str(f) in out
+    assert r.stderr == ""
+
+
+def test_query_payload_is_read_only_aggregation(env):
+    r = run(env, answer(GOOD), WAZUH_EXPORT_DAYS="7")
+    assert r.returncode == 0, r.stderr
+    argv = (env[1] / "curl.argv").read_text().split("\n")
+    assert BASE + "/api/ds/query" in argv and "--max-time" in argv and "-K" in argv
+    payload = json.loads(argv[argv.index("--data-binary") + 1])
+    q = payload["queries"][0]
+    assert q["datasource"]["uid"] == "wazuh-ds" and payload["from"] == "now-7d"
+    assert [a["field"] for a in q["bucketAggs"]] == ["rule.id", "rule.description", "rule.level", "agent.name"]
+    assert q["metrics"] == [{"id": "1", "type": "count"}]
+    assert json.loads(exported(env[2]).read_text())["window_days"] == 7
+
+
+def test_token_only_on_stdin_never_printed(env):
+    r = run(env, answer(GOOD))
+    assert r.returncode == 0
+    d = env[1]
+    assert TOKEN not in r.stdout and TOKEN not in r.stderr
+    assert TOKEN not in (d / "curl.argv").read_text()
+    assert TOKEN not in (d / "doppler.argv").read_text()
+    assert f"Authorization: Bearer {TOKEN}" in (d / "curl.stdin").read_text()
+    assert TOKEN not in exported(env[2]).read_text()
+    curl_env = (d / "curl.env").read_text()
+    assert TOKEN not in curl_env and not any(ln.startswith("TOK=") for ln in curl_env.splitlines())
+
+
+def test_token_not_printed_under_shell_tracing(env):
+    r = run(env, answer(GOOD), args=("-x",))
+    assert r.returncode == 0, r.stderr
+    assert TOKEN not in r.stdout + r.stderr
+
+
+def test_token_not_printed_under_tracing_on_failure(env):
+    r = run(env, "{not json", args=("-x",))
+    assert r.returncode == 1
+    assert TOKEN not in r.stdout + r.stderr
+
+
+def test_missing_token_fails_closed(env):
+    r = run(env, answer(GOOD), FAKE_DOPPLER_FAIL="1")
+    assert r.returncode == 1 and r.stdout == "" and "token" in r.stderr
+    assert not (env[1] / "curl.stdin").exists() and exported(env[2]) is None
+    r = run(env, answer(GOOD), FAKE_TOKEN="")
+    assert r.returncode == 1 and "empty" in r.stderr and not (env[1] / "curl.stdin").exists()
+
+
+@pytest.mark.parametrize("tok", ['abc"def', "abc\\def", "abc\ndef", "abc\x07def"])
+def test_token_with_header_breaking_characters_refused(env, tok):
+    r = run(env, answer(GOOD), FAKE_TOKEN=tok)
+    assert r.returncode == 1 and not (env[1] / "curl.stdin").exists()
+
+
+def test_plain_http_needs_explicit_opt_in(env):
+    for v in (None, "0", "yes", ""):
+        r = run(env, answer(GOOD), WAZUH_EXPORT_ALLOW_HTTP=v)
+        assert r.returncode == 1 and r.stdout == "" and "WAZUH_EXPORT_ALLOW_HTTP" in r.stderr
+        assert not (env[1] / "curl.stdin").exists()
+
+
+def test_https_and_loopback_need_no_opt_in(env):
+    for base in ("https://grafana.invalid:3000", "http://127.0.0.1:3000", "http://localhost:3000", "http://[::1]:3000"):
+        r = run(env, answer(GOOD), WAZUH_EXPORT_ALLOW_HTTP=None, GRAFANA_BASE_URL=base,
+                WAZUH_EXPORT_STAMP="s" + str(abs(hash(base))))
+        assert r.returncode == 0, (base, r.stderr)
+
+
+@pytest.mark.parametrize("base", ["", "ftp://h", "http://h:3000?x=1", "http://u:p@h", "http://h/x y",
+                                  "http://h/$(id)", "file:///etc/passwd"])
+def test_bad_address_refused(env, base):
+    r = run(env, answer(GOOD), GRAFANA_BASE_URL=base)
+    assert r.returncode == 1 and not (env[1] / "curl.stdin").exists()
+
+
+def test_loopback_lookalike_needs_opt_in(env):
+    r = run(env, answer(GOOD), WAZUH_EXPORT_ALLOW_HTTP=None, GRAFANA_BASE_URL="http://127.0.0.1.evil.com:3000")
+    assert r.returncode == 1 and not (env[1] / "curl.stdin").exists()
+
+
+@pytest.mark.parametrize("k,v", [("WAZUH_DS_UID", ""), ("WAZUH_DS_UID", "a b"), ("WAZUH_DS_UID", 'x"y'),
+                                 ("WAZUH_EXPORT_DAYS", "0"), ("WAZUH_EXPORT_DAYS", "91"), ("WAZUH_EXPORT_DAYS", "3d"),
+                                 ("WAZUH_FIELD_RULE_ID", 'rule.id"}'), ("WAZUH_FIELD_AGENT", ""),
+                                 ("WAZUH_EXPORT_DS_TYPE", "a b")])
+def test_bad_settings_refused_before_token_read(env, k, v):
+    r = run(env, answer(GOOD), **{k: v})
+    assert r.returncode == 1 and not (env[1] / "doppler.argv").exists()
+
+
+def test_hostile_rule_names_are_stripped_in_output_and_file(env):
+    evil = "ev\x1b[31mil\x07 ‮desc⁦ \x85x\x00y"
+    rows = [("1\x1b", evil, 7, "ag\x1b]0;t\x07ent‎", 5), ("2", "z" * 500, "9", "a", 4)]
+    r = run(env, answer(rows))
+    assert r.returncode == 0, r.stderr
+    f = exported(env[2])
+    for text in (r.stdout, f.read_text()):
+        for ch in ("\x1b", "\x07", "‮", "⁦", "\x85", "\x00", "‎"):
+            assert ch not in text
+    assert "z" * 200 not in r.stdout
+    assert max(len(x) for x in r.stdout.splitlines()) < 400
+    assert json.loads(f.read_text())["total"] == 9
+
+
+def test_curl_failure_fails_closed(env):
+    r = run(env, answer(GOOD), FAKE_CURL_EXIT="28")
+    assert r.returncode == 1 and r.stdout == "" and "curl failed" in r.stderr and exported(env[2]) is None
+
+
+def test_http_error_fails_closed(env):
+    r = run(env, answer(GOOD), FAKE_CURL_CODE="401")
+    assert r.returncode == 1 and "HTTP 401" in r.stderr and exported(env[2]) is None
+
+
+@pytest.mark.parametrize("body", [
+    "{not json", "[]", "null", {"message": "x"}, {"results": {}}, {"results": {"A": {"error": "boom"}}},
+    {"results": {"A": {"frames": "no"}}}, {"results": {"A": {"frames": []}, "B": {"frames": []}}},
+    answer(GOOD, fields=("a", "b", "c", "d", "Count")),
+    answer([("1", "d", "x", "a", 1)]),                      # level not numeric
+    answer([("1", "d", 5, "a", -3)]),                       # negative count
+    answer([("1", "d", 5, "a", "many")]),                   # non-numeric count
+    answer([("1", "d", 5, "a", 1.5)]),                      # fractional count
+    answer([(None, "d", 5, "a", 1)]),                       # null rule id
+])
+def test_malformed_answer_fails_closed(env, body):
+    r = run(env, body)
+    assert r.returncode == 1 and r.stdout == "" and r.stderr.startswith("wazuh-alert-export:")
+    assert exported(env[2]) is None
+    assert TOKEN not in r.stderr
+
+
+def test_ragged_columns_fail_closed(env):
+    body = answer(GOOD)
+    body["results"]["A"]["frames"][0]["data"]["values"][4].pop()
+    r = run(env, body)
+    assert r.returncode == 1 and exported(env[2]) is None
+
+
+def test_empty_result_is_reported_not_exported(env):
+    r = run(env, answer([]))
+    assert r.returncode == 1 and "no Wazuh alerts" in r.stderr and exported(env[2]) is None
+
+
+def test_too_many_rows_refuses_truncated_export(env):
+    rows = [(str(i), "d", 5, "a", 1) for i in range(20001)]
+    r = run(env, answer(rows))
+    assert r.returncode == 1 and "truncated" in r.stderr and exported(env[2]) is None
+
+
+def test_missing_agent_shown_as_none(env):
+    r = run(env, answer([("1", "d", 5, None, 3), ("1", "d", 5, "", 2)]))
+    assert r.returncode == 0, r.stderr
+    rows = json.loads(exported(env[2]).read_text())["rows"]
+    assert all(x["agent"] == "(none)" for x in rows)
+
+
+def test_existing_output_directory_is_not_reused(env):
+    out = env[2]
+    r1 = run(env, answer(GOOD))
+    assert r1.returncode == 0
+    r2 = run(env, answer(GOOD), WAZUH_EXPORT_STAMP=next(out.iterdir()).name.removeprefix("wazuh-export-"))
+    assert r2.returncode == 1 and "exists" in r2.stderr
+
+
+def test_unknown_argument_refused(env):
+    p = subprocess.run(["bash", SCRIPT, "--x"], capture_output=True, text=True, env=env[0],
+                       stdin=subprocess.DEVNULL, timeout=30, check=False)
+    assert p.returncode == 1 and "usage" in p.stderr

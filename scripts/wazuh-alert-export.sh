@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Read-only export of Wazuh alert counts (issue #225, stage S1). Run on the owner's laptop:
+#
+#   GRAFANA_BASE_URL=<your Grafana address> WAZUH_DS_UID=<Wazuh datasource uid> \
+#     bash scripts/wazuh-alert-export.sh
+#
+# Asks Grafana's datasource query endpoint (/api/ds/query) for the Wazuh alerts already in the
+# indexer and counts them, for the chosen window, grouped by rule id, rule description, rule level
+# and agent name. It writes the full table to a private file (mode 0600 in a 0700 folder, outside
+# the repo) and prints only counts and names: totals, counts per level and the busiest rules. No
+# raw log content (no full_log, no data.* fields) is requested, so none can be printed or stored.
+#
+# This is stage S1 only: it classifies nothing, tunes nothing and enables nothing.
+#
+# Security model, same as the Grafana rules-export script:
+#   - The Viewer token is read from the secret manager on this machine. It is never printed,
+#     never in a command line and never written to a file; curl gets it on stdin (-K -).
+#   - Read-only: one POST that only runs an aggregation query. The address comes from the
+#     environment (GRAFANA_BASE_URL); https is always accepted, plain http only for loopback or
+#     with WAZUH_EXPORT_ALLOW_HTTP=1 (a private network you trust).
+#   - Fails closed with a clear message on any error (nothing is written on failure). Bounded
+#     runtime (curl --max-time, --max-filesize) and bounded result size (MAX_ROWS).
+#   - Rule names, descriptions and agent names are untrusted text: control, bidi, zero-width and C1
+#     characters are stripped, and the text is cut short, before it is printed or stored.
+#
+# UNVERIFIED (not checked against the live system; the plan only says "OpenSearch read on
+# wazuh-alerts-*"), so each is configurable:
+#   - the Grafana datasource uid of the Wazuh indexer: WAZUH_DS_UID (required, no default);
+#   - the datasource type string: WAZUH_EXPORT_DS_TYPE (default grafana-opensearch-datasource);
+#   - the field names: WAZUH_FIELD_RULE_ID (rule.id), WAZUH_FIELD_DESC (rule.description),
+#     WAZUH_FIELD_LEVEL (rule.level), WAZUH_FIELD_AGENT (agent.name), WAZUH_TIME_FIELD (@timestamp).
+#     The plan and scripts/deploy-grafana-alerts.py use rule.id and rule.level; rule.description,
+#     agent.name and the time field are the usual Wazuh names but were not seen in the repo;
+#   - the shape of the Grafana answer: one table frame whose columns are named after the four
+#     fields plus "Count". The script refuses any other shape and names what it saw;
+#   - the terms sizes (500 rules, 3 descriptions, 3 levels, 200 agents per level); when the answer
+#     reaches the rule or agent size, a WARNING line says counts may be incomplete.
+# Optional: WAZUH_EXPORT_DAYS (1 to 90, default 30), WAZUH_EXPORT_QUERY (a Lucene filter, default
+# all alerts), WAZUH_EXPORT_DIR (default ~/.local/share/siem-docker-stack-dev), WAZUH_EXPORT_STAMP.
+set -euo pipefail
+# Never trace this script: a trace line would print the token. This also undoes bash -x and an
+# inherited SHELLOPTS=xtrace before anything secret is read.
+set +x
+
+MAX_ROWS=20000       # more rows than this means the answer was cut short: refuse it
+TERMS_RULES=500
+TERMS_DESC=3
+TERMS_LEVEL=3
+TERMS_AGENT=200
+TOP_RULES=25
+
+die() { echo "wazuh-alert-export: $*" >&2; exit 1; }
+
+command -v jq > /dev/null 2>&1 || die "jq is required"
+command -v curl > /dev/null 2>&1 || die "curl is required"
+[ "$#" -eq 0 ] || die "usage: wazuh-alert-export.sh (no arguments; settings come from the environment, see the header)"
+
+# ---- settings, all checked before the token is read -------------------------------------------
+BASE="${GRAFANA_BASE_URL-}"
+[ -n "$BASE" ] || die "GRAFANA_BASE_URL is not set; set it to your Grafana address (http(s)://host[:port])"
+BASE="${BASE%/}"
+URL_RE='^(https?)://(\[::1\]|[A-Za-z0-9._-]+)(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+[[ "$BASE" =~ $URL_RE ]] || die "GRAFANA_BASE_URL is not a plain http(s)://host[:port][/path] address"
+URL_SCHEME="${BASH_REMATCH[1]}"
+URL_HOST="${BASH_REMATCH[2]}"
+
+# The address named here receives the Viewer token, so it must be trusted configuration.
+is_loopback() {
+    local oct
+    case "$1" in
+        localhost | '[::1]') return 0 ;;
+        127.*.*.*)
+            [[ "$1" =~ ^127(\.[0-9]{1,3}){3}$ ]] || return 1
+            for oct in ${1//./ }; do [ "$((10#$oct))" -le 255 ] || return 1; done
+            return 0 ;;
+    esac
+    return 1
+}
+if [ "$URL_SCHEME" = http ] && ! is_loopback "$URL_HOST" && [ "${WAZUH_EXPORT_ALLOW_HTTP-}" != 1 ]; then
+    die "GRAFANA_BASE_URL is plain http to a non-loopback host, which would send the token unencrypted; use https, or set WAZUH_EXPORT_ALLOW_HTTP=1 if you trust that network"
+fi
+
+check_name() { # name value regex what
+    [[ "$2" =~ $3 ]] || die "$1 is not valid ($4)"
+}
+DS_UID="${WAZUH_DS_UID-}"
+[ -n "$DS_UID" ] || die "WAZUH_DS_UID is not set; set it to the Grafana datasource uid of the Wazuh indexer"
+check_name WAZUH_DS_UID "$DS_UID" '^[A-Za-z0-9_-]{1,64}$' "letters, digits, _ and - only"
+DS_TYPE="${WAZUH_EXPORT_DS_TYPE-grafana-opensearch-datasource}"
+check_name WAZUH_EXPORT_DS_TYPE "$DS_TYPE" '^[A-Za-z0-9_.-]{1,64}$' "letters, digits, _ . - only"
+FIELD_RE='^[A-Za-z0-9_.@-]{1,64}$'
+F_ID="${WAZUH_FIELD_RULE_ID-rule.id}";          check_name WAZUH_FIELD_RULE_ID "$F_ID" "$FIELD_RE" "a field name"
+F_DESC="${WAZUH_FIELD_DESC-rule.description}";  check_name WAZUH_FIELD_DESC "$F_DESC" "$FIELD_RE" "a field name"
+F_LEVEL="${WAZUH_FIELD_LEVEL-rule.level}";      check_name WAZUH_FIELD_LEVEL "$F_LEVEL" "$FIELD_RE" "a field name"
+F_AGENT="${WAZUH_FIELD_AGENT-agent.name}";      check_name WAZUH_FIELD_AGENT "$F_AGENT" "$FIELD_RE" "a field name"
+F_TIME="${WAZUH_TIME_FIELD-@timestamp}";        check_name WAZUH_TIME_FIELD "$F_TIME" "$FIELD_RE" "a field name"
+DAYS="${WAZUH_EXPORT_DAYS-30}"
+check_name WAZUH_EXPORT_DAYS "$DAYS" '^[0-9]{1,2}$' "a whole number of days, 1 to 90"
+DAYS=$((10#$DAYS))
+{ [ "$DAYS" -ge 1 ] && [ "$DAYS" -le 90 ]; } || die "WAZUH_EXPORT_DAYS is not valid (a whole number of days, 1 to 90)"
+LUCENE="${WAZUH_EXPORT_QUERY-}"
+case "$LUCENE" in
+    *[[:cntrl:]]*) die "WAZUH_EXPORT_QUERY has control characters" ;;
+esac
+[ "${#LUCENE}" -le 500 ] || die "WAZUH_EXPORT_QUERY is longer than 500 characters"
+STAMP="${WAZUH_EXPORT_STAMP-$(date +%Y%m%d-%H%M%S)}"
+check_name WAZUH_EXPORT_STAMP "$STAMP" '^[A-Za-z0-9_-]{1,40}$' "letters, digits, _ and - only"
+OUT_PARENT="${WAZUH_EXPORT_DIR-${HOME:?HOME is not set}/.local/share/siem-docker-stack-dev}"
+[ -n "$OUT_PARENT" ] || die "WAZUH_EXPORT_DIR is empty"
+OUT_DIR="$OUT_PARENT/wazuh-export-$STAMP"
+[ ! -e "$OUT_DIR" ] || die "$OUT_DIR already exists; not reusing it"
+
+# ---- the token ----------------------------------------------------------------------------------
+TOK=$(doppler secrets get GRAFANA_VIEWER_TOKEN --plain --project homelab --config prd_network 2> /dev/null) \
+    || die "could not read the token from the secret manager"
+[ -n "$TOK" ] || die "the token is empty"
+case "$TOK" in
+    *[[:cntrl:]]* | *'"'* | *\\*) die "the token has characters that are not allowed in a header" ;;
+esac
+
+# ---- the query: counts only, nested terms aggregation, no document fields ----------------------
+payload=$(jq -nc --arg uid "$DS_UID" --arg type "$DS_TYPE" --arg time "$F_TIME" --arg q "$LUCENE" \
+    --arg f1 "$F_ID" --arg f2 "$F_DESC" --arg f3 "$F_LEVEL" --arg f4 "$F_AGENT" --arg days "$DAYS" \
+    --arg s1 "$TERMS_RULES" --arg s2 "$TERMS_DESC" --arg s3 "$TERMS_LEVEL" --arg s4 "$TERMS_AGENT" '
+  def terms($id; $f; $size): {id: $id, type: "terms", field: $f,
+    settings: {size: $size, order: "desc", orderBy: "_count", min_doc_count: "1"}};
+  {from: ("now-" + $days + "d"), to: "now", queries: [{refId: "A", datasource: {type: $type, uid: $uid},
+    queryType: "lucene", query: $q, timeField: $time, metrics: [{id: "1", type: "count"}],
+    bucketAggs: [terms("2"; $f1; $s1), terms("3"; $f2; $s2), terms("4"; $f3; $s3), terms("5"; $f4; $s4)]}]}')
+
+rc=0
+resp=$(printf 'header = "Authorization: Bearer %s"\n' "$TOK" \
+    | curl -sS -K - --max-time 60 --connect-timeout 5 --proto '=http,https' \
+        --max-filesize 16777216 -H 'Content-Type: application/json' \
+        --data-binary "$payload" -w '\n%{http_code}' "$BASE/api/ds/query") || rc=$?
+[ "$rc" -eq 0 ] || die "curl failed (exit $rc)"
+code="${resp##*$'\n'}"
+body="${resp%$'\n'*}"
+[ "$code" = "200" ] || die "Grafana answered HTTP $code"
+
+# ---- parse: strict, one pass, sanitize every untrusted string -----------------------------------
+parsed=$(printf '%s' "$body" | jq -c --arg f1 "$F_ID" --arg f2 "$F_DESC" --arg f3 "$F_LEVEL" --arg f4 "$F_AGENT" \
+    --argjson days "$DAYS" --argjson max "$MAX_ROWS" '
+  def clean($n): tostring
+    | gsub("[\\x{0}-\\x{1f}\\x{7f}-\\x{9f}\\x{61c}\\x{200b}-\\x{200f}\\x{2028}-\\x{202e}\\x{2066}-\\x{2069}\\x{feff}]"; "")
+    | .[0:$n] | if . == "" then "(blank)" else . end;
+  def column($names; $n): ($names | index($n)) as $i
+    | if $i == null then error("the answer has no column " + ($n | clean(40))) else $i end;
+  if (type) != "object" then error("the answer is not a JSON object")
+  elif has("message") or has("error") then error("Grafana returned an error")
+  elif ((.results | type) != "object") then error("the answer has no results")
+  elif (.results | keys) != ["A"] then error("the answer results do not match the query sent")
+  elif (.results.A | has("error")) then error("the query returned an error")
+  elif ((.results.A.frames | type) != "array") then error("the answer has no frames")
+  elif (.results.A.frames | length) == 0 then {days: $days, rows: []}
+  elif (.results.A.frames | length) != 1 then error("the answer has more than one frame")
+  else
+    .results.A.frames[0] as $fr
+    | if ((($fr.schema.fields) | type) != "array") or ((($fr.data.values) | type) != "array")
+         or (($fr.schema.fields | length) != ($fr.data.values | length))
+         or ([$fr.data.values[] | type] | all(. == "array") | not)
+         or (([$fr.data.values[] | length] | unique | length) > 1)
+      then error("the result frame is malformed")
+      else ($fr.schema.fields | map(.name)) as $names
+        | if ($names | all(type == "string") | not) then error("the result frame is malformed")
+          elif (($names | index($f1)) == null or ($names | index($f2)) == null or ($names | index($f3)) == null
+                or ($names | index($f4)) == null or ($names | index("Count")) == null)
+          then error("the answer columns are not the expected ones; saw: " + ($names | map(clean(30)) | join(",")))
+          else
+            [column($names; $f1), column($names; $f2), column($names; $f3), column($names; $f4), column($names; "Count")] as $c
+            | ($fr.data.values[0] | length) as $len
+            | if $len > $max then error("more than " + ($max | tostring) + " rows; the answer is truncated, refusing it")
+              else
+                {days: $days, rows: [range(0; $len) as $i
+                  | ($c | map($fr.data.values[.][$i])) as $v
+                  | if ($v[0] == null or ($v[0] | type) == "object" or ($v[0] | type) == "array") then error("a rule id is missing")
+                    elif ($v[2] | type) != "number" and (($v[2] | type) != "string" or ($v[2] | test("^[0-9]{1,3}$") | not))
+                    then error("a rule level is not a number")
+                    elif ($v[4] | type) != "number" or $v[4] < 0 or $v[4] != ($v[4] | floor)
+                    then error("a count is not a whole number")
+                    elif ($v[2] | tonumber) < 0 or ($v[2] | tonumber) != (($v[2] | tonumber) | floor)
+                    then error("a rule level is not a whole number")
+                    else {rule_id: ($v[0] | clean(40)),
+                          description: (if $v[1] == null then "(blank)" else ($v[1] | clean(200)) end),
+                          level: ($v[2] | tonumber),
+                          agent: (if $v[3] == null or $v[3] == "" then "(none)" else ($v[3] | clean(80)) end),
+                          count: $v[4]} end]}
+              end
+          end
+      end
+  end' 2>&1) || die "could not read the Grafana answer: $(printf '%s' "$parsed" | head -c 300 | tr -d '[:cntrl:]')"
+
+nrows=$(printf '%s' "$parsed" | jq '.rows | length')
+[ "$nrows" -gt 0 ] || die "no Wazuh alerts in the last $DAYS days for this query (check WAZUH_DS_UID, the field names and WAZUH_EXPORT_QUERY)"
+
+# ---- write the private file (only after the whole answer was accepted) --------------------------
+umask 077
+mkdir -p "$OUT_PARENT" || die "could not create $OUT_PARENT"
+mkdir "$OUT_DIR" || die "could not create $OUT_DIR"
+chmod 700 "$OUT_DIR"
+OUT_FILE="$OUT_DIR/alert-counts.json"
+printf '%s' "$parsed" | jq --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson tr "$TERMS_RULES" --argjson ta "$TERMS_AGENT" '
+  {exported_at: $at, window_days: .days, total: ([.rows[].count] | add),
+   terms_sizes: {rules: $tr, agents: $ta},
+   rows: (.rows | sort_by(-.count, .rule_id, .agent))}' > "$OUT_FILE" || die "could not write $OUT_FILE"
+chmod 600 "$OUT_FILE"
+
+# ---- print counts and names only ----------------------------------------------------------------
+summary=$(jq -r --argjson top "$TOP_RULES" --argjson tr "$TERMS_RULES" --argjson ta "$TERMS_AGENT" '
+  def pad($w): . + (" " * ([$w - length, 0] | max));
+  def rpad($w): (" " * ([$w - length, 0] | max)) + .;
+  (.rows | group_by(.rule_id) | map({id: .[0].rule_id, level: (max_by(.count).level), n: (map(.count) | add),
+     agents: (map(.agent) | unique | length), d: (max_by(.count).description)}) | sort_by(-.n, .id)) as $r
+  | ([.rows[].agent] | unique | length) as $na
+  | "window: last \(.window_days) days",
+    "alerts: \(.total)",
+    "rules: \($r | length)",
+    "agents: \($na)",
+    "per level: " + ([.rows | group_by(.level)[] | "L\(.[0].level)=\(map(.count) | add)"] | join(" ")),
+    (if ($r | length) >= $tr or $na >= $ta
+     then "WARNING: the answer reached the rule or agent size limit; counts may be incomplete" else empty end),
+    "",
+    ([{id: "RULE", level: "LEVEL", n: "ALERTS", agents: "AGENTS", d: "DESCRIPTION"}]
+      + ($r[:$top] | map(.level |= tostring | .n |= tostring | .agents |= tostring))) as $t
+    | ([$t[].id | length] | max) as $wi | ([$t[].level | length] | max) as $wl
+    | ([$t[].n | length] | max) as $wn | ([$t[].agents | length] | max) as $wa
+    | ($t[] | [(.id | pad($wi)), (.level | pad($wl)), (.n | rpad($wn)), (.agents | rpad($wa)), .d[0:60]] | join("  ")),
+    (if ($r | length) > $top then "... \($r | length) rules in total; the file has all of them" else empty end)' "$OUT_FILE") \
+    || die "could not format the export"
+printf '%s\n' "$summary"
+echo
+echo "exported to: $OUT_FILE"
