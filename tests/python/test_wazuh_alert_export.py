@@ -66,7 +66,7 @@ def env(tmp_path):
     return e, d, out
 
 
-def run(env, body=None, args=(), **extra):
+def run(env, body=None, args=(), script=None, **extra):
     e, d, _ = env
     if body is not None:
         (d / "body.json").write_text(body if isinstance(body, str) else json.dumps(body))
@@ -75,7 +75,7 @@ def run(env, body=None, args=(), **extra):
     e = {**e, **extra}
     for k in [k for k, v in e.items() if v is None]:
         del e[k]
-    return subprocess.run(["bash", *args, SCRIPT], capture_output=True, text=True, env=e,
+    return subprocess.run(["bash", *args, script or SCRIPT], capture_output=True, text=True, env=e,
                           stdin=subprocess.DEVNULL, timeout=60, check=False)
 
 
@@ -249,7 +249,7 @@ def test_too_many_rows_refuses_truncated_export(env, n):
 
 
 def test_just_under_the_row_cap_is_accepted(env):
-    rows = [(str(i), "d", 5, "a", 1) for i in range(19999)]
+    rows = [(str(i % 400), "d", 5, f"agent{i}", 1) for i in range(19999)]   # under every aggregation size
     r = run(env, answer(rows))
     assert r.returncode == 0, r.stderr
     assert json.loads(exported(env[2]).read_text())["total"] == 19999
@@ -324,19 +324,50 @@ def test_failure_after_output_is_built_leaves_nothing(env):
     assert out.exists() and list(out.iterdir()) == []
 
 
-def test_description_aggregation_limit_warns(env):
+def _refused_saturated(r, env):
+    assert r.returncode == 1 and "size limit" in r.stderr and r.stdout == "" and exported(env[2]) is None
+    assert not env[2].exists() or list(env[2].iterdir()) == []
+
+
+def test_description_aggregation_limit_refused(env):
     rows = [("1", f"description-{c}", 1 + i, "agent", 10 - i) for i, c in enumerate("abc")]
-    r = run(env, answer(rows))
-    assert r.returncode == 0 and "WARNING" in r.stdout and "incomplete" in r.stdout
+    _refused_saturated(run(env, answer(rows)), env)
 
 
-def test_level_aggregation_limit_warns(env):
+def test_level_aggregation_limit_refused(env):
     rows = [("1", "same", lvl, "agent", 10) for lvl in (3, 4, 5)]
-    r = run(env, answer(rows))
-    assert r.returncode == 0 and "WARNING" in r.stdout
+    _refused_saturated(run(env, answer(rows)), env)
 
 
-def test_below_aggregation_limits_no_warning(env):
+def test_saturation_is_judged_on_raw_values_not_truncated_ones(env):
+    prefix = "x" * 200   # three buckets that look identical after the text is cut to 200 characters
+    rows = [("1", prefix + "-a", 5, "agent", 3), ("1", prefix + "-b", 5, "agent", 2), ("1", prefix + "-c", 5, "agent", 1)]
+    _refused_saturated(run(env, answer(rows)), env)
+
+
+def test_agent_aggregation_limit_refused_per_bucket(env):
+    rows = [("1", "d", 5, f"agent{i}", 1) for i in range(200)]
+    _refused_saturated(run(env, answer(rows)), env)
+    # many agents across different buckets is fine: the limit applies per rule, description and level
+    rows = [(str(i // 100), "d", 5, f"agent{i}", 1) for i in range(300)]
+    r = run(env, answer(rows), WAZUH_EXPORT_STAMP="ok")
+    assert r.returncode == 0, r.stderr
+
+
+def test_rule_aggregation_limit_refused(env):
+    _refused_saturated(run(env, answer([(str(i), "d", 5, "a", 1) for i in range(500)])), env)
+    r = run(env, answer([(str(i), "d", 5, "a", 1) for i in range(499)]), WAZUH_EXPORT_STAMP="ok")
+    assert r.returncode == 0, r.stderr
+
+
+def test_all_four_configured_sizes_recorded_in_file(env):
+    r = run(env, answer(GOOD))
+    assert r.returncode == 0, r.stderr
+    assert json.loads(exported(env[2]).read_text())["terms_sizes"] == {
+        "rules": 500, "descriptions": 3, "levels": 3, "agents": 200}
+
+
+def test_below_aggregation_limits_accepted(env):
     rows = [("1", "a", 3, "agent", 10), ("1", "b", 3, "agent", 5), ("2", "c", 3, "agent", 1), ("2", "c", 4, "agent", 1)]
     r = run(env, answer(rows))
     assert r.returncode == 0 and "WARNING" not in r.stdout
@@ -368,3 +399,71 @@ def test_total_beyond_safe_integer_refused(env):
 def test_numbers_at_the_bounds_are_accepted(env):
     r = run(env, answer([("1", "d", 15, "a", 9007199254740991), ("2", "d", 0, "a", 0)]))
     assert r.returncode == 0, r.stderr
+
+
+# ---- Daybreak round 2 -------------------------------------------------------------------------
+
+def _unsafe_ancestor(tmp_path, mode):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    inner = shared / "mine"
+    inner.mkdir(mode=0o700)
+    shared.chmod(mode)
+    return shared, inner
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o707, 0o777])
+def test_unsafe_ancestor_refused_even_when_parent_is_private(env, tmp_path, mode):
+    shared, inner = _unsafe_ancestor(tmp_path, mode)
+    try:
+        for target in (inner, inner / "new" / "deeper"):
+            r = run(env, answer(GOOD), WAZUH_EXPORT_DIR=str(target))
+            assert r.returncode == 1 and "writable" in r.stderr
+            assert not (env[1] / "doppler.argv").exists()
+        assert list(inner.iterdir()) == []
+    finally:
+        shared.chmod(0o700)
+
+
+def test_mutant_without_ancestor_check_lets_unsafe_ancestor_through(env, tmp_path):
+    # proves the guard test above bites: with the ancestor check dropped the same layout is accepted
+    src = open(SCRIPT).read()
+    marker = 'check_ancestor "$acc"'
+    assert src.count(marker) == 1
+    mutant = tmp_path / "mutant.sh"
+    mutant.write_text(src.replace(marker, ":"))
+    shared, inner = _unsafe_ancestor(tmp_path, 0o777)
+    try:
+        r = run(env, answer(GOOD), script=str(mutant), WAZUH_EXPORT_DIR=str(inner))
+        assert r.returncode == 0, r.stderr
+    finally:
+        shared.chmod(0o700)
+
+
+def _stale(parent, name, age=7200, mode=0o700):
+    d = parent / name
+    d.mkdir()
+    (d / "alert-counts.json").write_text("{}")
+    d.chmod(mode)
+    t = os.stat(d).st_mtime - age
+    os.utime(d, (t, t))
+    return d
+
+
+def test_stale_temp_dirs_of_a_killed_run_are_removed_by_the_next_run(env):
+    out = env[2]
+    out.mkdir(mode=0o700)
+    stale = _stale(out, ".wazuh-export-tmp.AbC123")
+    fresh = _stale(out, ".wazuh-export-tmp.fresh1", age=0)            # may belong to a running export
+    odd = _stale(out, ".wazuh-export-tmp.not-valid")                  # name is not mktemp's shape
+    open_mode = _stale(out, ".wazuh-export-tmp.Open12", mode=0o755)   # not owner-only
+    target = out.parent / "elsewhere"
+    target.mkdir()
+    (target / "keep").write_text("x")
+    link = out / ".wazuh-export-tmp.Link12"
+    link.symlink_to(target)
+    r = run(env, answer(GOOD))
+    assert r.returncode == 0, r.stderr
+    assert not stale.exists()
+    assert fresh.exists() and odd.exists() and open_mode.exists()
+    assert link.is_symlink() and (target / "keep").exists()

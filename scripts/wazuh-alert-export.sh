@@ -18,7 +18,7 @@
 #   - Read-only: one POST that only runs an aggregation query. The address comes from the
 #     environment (GRAFANA_BASE_URL); https is always accepted, plain http only for loopback or
 #     with WAZUH_EXPORT_ALLOW_HTTP=1 (a private network you trust).
-#   - Fails closed with a clear message on any error (nothing is left behind on failure: the export is built in a temporary folder and renamed into place last). Bounded
+#   - Fails closed with a clear message on any error (nothing is left behind on failure: the export is built in a temporary folder and renamed into place last; only SIGKILL or power loss can strand one, and the next run removes it). Bounded
 #     runtime (curl --max-time, --max-filesize) and bounded result size (MAX_ROWS).
 #   - Rule names, descriptions and agent names are untrusted text: control, bidi, zero-width and C1
 #     characters are stripped, and the text is cut short, before it is printed or stored.
@@ -33,8 +33,9 @@
 #     agent.name and the time field are the usual Wazuh names but were not seen in the repo;
 #   - the shape of the Grafana answer: one table frame whose columns are named after the four
 #     fields plus "Count". The script refuses any other shape and names what it saw;
-#   - the terms sizes (500 rules, 3 descriptions, 3 levels, 200 agents per level); when the answer
-#     reaches the rule or agent size, a WARNING line says counts may be incomplete.
+#   - the terms sizes (500 rules, 3 descriptions per rule, 3 levels per description, 200 agents per
+#     level); when any aggregation reaches its size the answer may be missing buckets, so the script
+#     refuses it (judged on the raw values, before any text is cut) and writes nothing.
 # Optional: WAZUH_EXPORT_DAYS (1 to 90, default 30), WAZUH_EXPORT_QUERY (a Lucene filter, default
 # all alerts), WAZUH_EXPORT_DIR (default ~/.local/share/siem-docker-stack-dev), WAZUH_EXPORT_STAMP.
 set -euo pipefail
@@ -112,18 +113,32 @@ OUT_PARENT="${WAZUH_EXPORT_DIR-${HOME:?HOME is not set}/.local/share/siem-docker
 OUT_DIR="$OUT_PARENT/wazuh-export-$STAMP"
 [ ! -e "$OUT_DIR" ] || die "$OUT_DIR already exists; not reusing it"
 
-# The output parent must be an absolute path with no symlink in it and, once it exists, a real
-# directory that only this user can write to (no group or world write), so nobody else can swap
-# the export folder or redirect the write.
+# The output path must be absolute, hold no symlink, and every existing folder on it (the parent
+# itself and all its ancestors) must be owned by you or by root and not writable by group or others;
+# the one exception is a root-owned folder with the sticky bit (like /tmp). The parent itself must be
+# yours and private. Otherwise someone else could rename a folder on the path and redirect the export.
+# Residual, stated plainly: this is a check by path name, so a process running as your own user (or
+# root) can still swap things between the check and the use, and a same-user attacker is out of scope.
+check_ancestor() { # an existing path that is not a symlink
+    local path="$1" perm owner IFS=$' \t\n'
+    read -r perm _ owner _ <<< "$(LC_ALL=C ls -ldn -- "$path")"
+    { [ "$owner" = "$(id -u)" ] || [ "$owner" = 0 ]; } || die "$path is owned by another user; refusing it in the output path"
+    if [ "${perm:5:1}" = w ] || [ "${perm:8:1}" = w ]; then
+        { [ "$owner" = 0 ] && [[ "${perm:9:1}" == [tT] ]]; } \
+            || die "$path is group or world writable (and not a root-owned sticky folder); refusing it in the output path"
+    fi
+}
 check_parent() {
     local p="$OUT_PARENT" part acc="" perm
     [[ "$p" == /* ]] || die "WAZUH_EXPORT_DIR must be an absolute path"
+    check_ancestor /
     local IFS=/
     for part in $p; do
         [ -n "$part" ] || continue
         acc="$acc/$part"
         if [ -L "$acc" ]; then die "$acc is a symlink; refusing it in the output path"; fi
         [ -e "$acc" ] || break
+        check_ancestor "$acc"
     done
     if [ -e "$p" ]; then
         [ -d "$p" ] || die "$p is not a directory"
@@ -164,7 +179,8 @@ body="${resp%$'\n'*}"
 
 # ---- parse: strict, one pass, sanitize every untrusted string -----------------------------------
 parsed=$(printf '%s' "$body" | jq -c --arg f1 "$F_ID" --arg f2 "$F_DESC" --arg f3 "$F_LEVEL" --arg f4 "$F_AGENT" \
-    --argjson days "$DAYS" --argjson max "$MAX_ROWS" --argjson maxlevel "$MAX_LEVEL" --argjson maxcount "$MAX_COUNT" '
+    --argjson days "$DAYS" --argjson max "$MAX_ROWS" --argjson maxlevel "$MAX_LEVEL" --argjson maxcount "$MAX_COUNT" \
+    --argjson tr "$TERMS_RULES" --argjson td "$TERMS_DESC" --argjson tl "$TERMS_LEVEL" --argjson ta "$TERMS_AGENT" '
   def clean($n): tostring
     | gsub("[\\x{0}-\\x{1f}\\x{7f}-\\x{9f}\\x{61c}\\x{200b}-\\x{200f}\\x{2028}-\\x{202e}\\x{2066}-\\x{2069}\\x{feff}]"; "")
     | .[0:$n] | if . == "" then "(blank)" else . end;
@@ -195,7 +211,8 @@ parsed=$(printf '%s' "$body" | jq -c --arg f1 "$F_ID" --arg f2 "$F_DESC" --arg f
             | ($fr.data.values[0] | length) as $len
             | if $len >= $max then error($max | tostring | "\(.) or more rows; the answer may be truncated, refusing it")
               else
-                {days: $days, rows: [range(0; $len) as $i
+                [range(0; $len) as $i | ($c | map($fr.data.values[.][$i]))] as $raw
+                | {days: $days, rows: [range(0; $len) as $i
                   | ($c | map($fr.data.values[.][$i])) as $v
                   | if ($v[0] == null or ($v[0] | type) == "object" or ($v[0] | type) == "array") then error("a rule id is missing")
                     elif ($v[2] | type) != "number" and (($v[2] | type) != "string" or ($v[2] | test("^[0-9]{1,3}$") | not))
@@ -211,6 +228,13 @@ parsed=$(printf '%s' "$body" | jq -c --arg f1 "$F_ID" --arg f2 "$F_DESC" --arg f
                           agent: (if $v[3] == null or $v[3] == "" then "(none)" else ($v[3] | clean(80)) end),
                           count: $v[4]} end]}
                   | if ([.rows[].count] | add) > $maxcount then error("the total count is beyond the safe range") else . end
+                  # saturation is judged on the raw bucket values, before any text is cut short
+                  | if (($raw | map(.[0] | tostring) | unique | length) >= $tr)
+                       or ($raw | group_by(.[0] | tostring) | any(([.[] | .[1] | tostring] | unique | length) >= $td))
+                       or ($raw | group_by([(.[0] | tostring), (.[1] | tostring)]) | any(([.[] | .[2] | tostring] | unique | length) >= $tl))
+                       or ($raw | group_by([(.[0] | tostring), (.[1] | tostring), (.[2] | tostring)]) | any(([.[] | .[3] | tostring] | unique | length) >= $ta))
+                    then error("the answer reached an aggregation size limit (rules, descriptions, levels or agents); counts would be incomplete, refusing it")
+                    else . end
               end
           end
       end
@@ -225,19 +249,28 @@ mkdir -p "$OUT_PARENT" || die "could not create $OUT_PARENT"
 check_parent
 # Build everything in a private temporary folder next to the final one and rename it into place only
 # after every step has worked, so a failure leaves nothing behind.
+# A run killed without a chance to clean up (SIGKILL, power loss) leaves its private temporary folder;
+# remove such leftovers: exact mktemp-shaped name, a real folder (not a symlink), owned by you, owner-only,
+# and older than an hour (so a running export is never touched).
+for stale in "$OUT_PARENT"/.wazuh-export-tmp.*; do
+    [[ "${stale##*/}" =~ ^\.wazuh-export-tmp\.[A-Za-z0-9]{6}$ ]] || continue
+    [ -d "$stale" ] && [ ! -L "$stale" ] && [ -O "$stale" ] || continue
+    [[ "$(LC_ALL=C ls -ld -- "$stale")" == drwx------* ]] || continue
+    [ -n "$(find "$stale" -maxdepth 0 -mmin +60 2> /dev/null)" ] || continue
+    rm -rf -- "$stale" || echo "wazuh-export: could not remove the stale folder $stale" >&2
+done
 TMP_DIR=$(mktemp -d "$OUT_PARENT/.wazuh-export-tmp.XXXXXX") || die "could not create a temporary folder in $OUT_PARENT"
 trap '[ -z "${TMP_DIR-}" ] || rm -rf -- "$TMP_DIR"' EXIT
 chmod 700 "$TMP_DIR"
 OUT_FILE="$TMP_DIR/alert-counts.json"
-printf '%s' "$parsed" | jq --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson tr "$TERMS_RULES" --argjson ta "$TERMS_AGENT" '
+printf '%s' "$parsed" | jq --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson tr "$TERMS_RULES" --argjson td "$TERMS_DESC" --argjson tl "$TERMS_LEVEL" --argjson ta "$TERMS_AGENT" '
   {exported_at: $at, window_days: .days, total: ([.rows[].count] | add),
-   terms_sizes: {rules: $tr, agents: $ta},
+   terms_sizes: {rules: $tr, descriptions: $td, levels: $tl, agents: $ta},
    rows: (.rows | sort_by(-.count, .rule_id, .agent))}' > "$OUT_FILE" || die "could not write $OUT_FILE"
 chmod 600 "$OUT_FILE"
 
 # ---- print counts and names only ----------------------------------------------------------------
-summary=$(jq -r --argjson top "$TOP_RULES" --argjson tr "$TERMS_RULES" --argjson ta "$TERMS_AGENT" \
-    --argjson td "$TERMS_DESC" --argjson tl "$TERMS_LEVEL" '
+summary=$(jq -r --argjson top "$TOP_RULES" '
   def pad($w): . + (" " * ([$w - length, 0] | max));
   def rpad($w): (" " * ([$w - length, 0] | max)) + .;
   (.rows | group_by(.rule_id) | map({id: .[0].rule_id, level: (max_by(.count).level), n: (map(.count) | add),
@@ -248,10 +281,6 @@ summary=$(jq -r --argjson top "$TOP_RULES" --argjson tr "$TERMS_RULES" --argjson
     "rules: \($r | length)",
     "agents: \($na)",
     "per level: " + ([.rows | group_by(.level)[] | "L\(.[0].level)=\(map(.count) | add)"] | join(" ")),
-    (if ($r | length) >= $tr or $na >= $ta
-        or (.rows | group_by(.rule_id) | any(([.[].description] | unique | length) >= $td))
-        or (.rows | group_by([.rule_id, .description]) | any(([.[].level] | unique | length) >= $tl))
-     then "WARNING: the answer reached a rule, description, level or agent size limit; counts may be incomplete" else empty end),
     "",
     ([{id: "RULE", level: "LEVEL", n: "ALERTS", agents: "AGENTS", d: "DESCRIPTION"}]
       + ($r[:$top] | map(.level |= tostring | .n |= tostring | .agents |= tostring))) as $t

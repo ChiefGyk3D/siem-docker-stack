@@ -30,13 +30,21 @@ Connections, Data sources (the uid is in the address of the Wazuh data source pa
   (folder mode 0700, file mode 0600, outside the repo; keep it out of git). Each row has `rule_id`,
   `description`, `level`, `agent` and `count`. Rule and agent names are untrusted text: control, bidi and
   zero-width characters are stripped and long text is cut before it is printed or stored.
-- Nothing is left behind when anything goes wrong: the export is built in a private temporary folder and
-  renamed into place only after every step worked. The script exits 1 with one line on stderr for: a
-  missing or empty token, a curl failure or timeout (60 s), a non-200 answer, a malformed or unexpected
-  answer, an empty result, 20000 or more rows (the answer may be truncated, so it is refused, never
-  exported), a rule level outside 0 to 15, or a count (or total) above 2^53-1.
-- The output parent folder (`WAZUH_EXPORT_DIR`) must be an absolute path with no symlink in it and, once it
-  exists, a directory you own that is not group or world writable. Anything else is refused.
+- Nothing is left behind when anything goes wrong: the export is built in a private temporary folder
+  (`.wazuh-export-tmp.XXXXXX` inside the output parent) and renamed into place only after every step worked.
+  The script exits 1 with one line on stderr for: a missing or empty token, a curl failure or timeout (60 s),
+  a non-200 answer, a malformed or unexpected answer, an empty result, 20000 or more rows (the answer may be
+  truncated), a rule level outside 0 to 15, a count (or total) above 2^53-1, or an aggregation that reached
+  its size (see below). One exception: SIGKILL, power loss or a shell crash cannot be caught, so the
+  temporary folder can stay behind. The next run removes such leftovers: only a real folder (not a symlink)
+  named exactly like mktemp's `.wazuh-export-tmp.` plus six letters or digits, owned by you, mode 0700 and
+  older than an hour (so a running export is never touched).
+- The output path (`WAZUH_EXPORT_DIR`) must be absolute with no symlink in it. Every existing folder on it,
+  the parent and all its ancestors, must be owned by you or root and not writable by group or others (a
+  root-owned folder with the sticky bit, like `/tmp`, is the one exception), and the parent itself must be
+  yours and private. Anything else is refused before the token is read. Residual risk, stated plainly: this is
+  a check by path name, not by held file descriptors, so a process running as your own user (or root) can
+  still swap a folder between the check and its use. A same-user attacker is outside what this script defends.
 
 ## Settings (environment)
 
@@ -63,8 +71,10 @@ line and do not take it from a file or a shared shell profile you do not control
   usual Wazuh names but are not confirmed in this repo) and the shape of the answer (one table frame with the
   four fields plus `Count`). If a name is wrong the script says which column it did not find; set the
   variables above and run again.
-- The terms sizes (500 rules, 3 descriptions per rule, 3 levels per description, 200 agents) are fixed in
-  the script. If the answer reaches any of them the script prints a WARNING that counts may be incomplete.
+- The terms sizes (500 rules, 3 descriptions per rule, 3 levels per description, 200 agents per rule,
+  description and level) are fixed in the script and recorded in the JSON (`terms_sizes`). If an aggregation
+  reaches its size, buckets may be missing, so the script refuses the answer and writes nothing (judged on the
+  raw values, before any text is cut short). Narrow the window or add a `WAZUH_EXPORT_QUERY` filter and run again.
 - The first live run is the verification. Record the result in issue #225.
 
 ## Next stages (not part of this script)
