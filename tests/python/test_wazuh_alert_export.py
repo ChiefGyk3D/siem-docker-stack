@@ -21,6 +21,12 @@ BASE = "http://grafana.invalid:3000"
 
 FAKE_CURL = r'''#!/usr/bin/env bash
 printf '%s\n' "$@" > "$FAKE_DIR/curl.argv"
+# real curl reads a default .curlrc unless -q is its first option; model that, so a missing -q is visible
+if [ "${1:-}" != "-q" ]; then
+    for rc in "${CURL_HOME:-/nonexistent}/.curlrc" "${HOME:-/nonexistent}/.curlrc"; do
+        [ ! -e "$rc" ] || echo honored > "$FAKE_DIR/curlrc.honored"
+    done
+fi
 cat > "$FAKE_DIR/curl.stdin"
 env > "$FAKE_DIR/curl.env"
 if [ -n "${FAKE_CURL_EXIT:-}" ]; then echo "curl: (28) timed out" >&2; exit "$FAKE_CURL_EXIT"; fi
@@ -108,7 +114,13 @@ def test_query_payload_is_read_only_aggregation(env):
     payload = json.loads(argv[argv.index("--data-binary") + 1])
     q = payload["queries"][0]
     assert q["datasource"]["uid"] == "wazuh-ds" and payload["from"] == "now-7d"
-    assert [a["field"] for a in q["bucketAggs"]] == ["rule.id", "rule.description", "rule.level", "agent.name"]
+    aggs = q["bucketAggs"]
+    assert [a["field"] for a in aggs] == ["rule.id", "rule.description", "rule.level", "agent.name"]
+    # description under rule id, level under description, agent under level (nested, not siblings)
+    assert [a.get("parent") for a in aggs] == [None, aggs[0]["id"], aggs[1]["id"], aggs[2]["id"]]
+    assert len({a["id"] for a in aggs}) == 4
+    # a deliberate missing-value bucket for every dimension, so no alert is silently dropped
+    assert [a["settings"]["missing"] for a in aggs] == ["(missing)", "(missing)", "-1", "(missing)"]
     assert q["metrics"] == [{"id": "1", "type": "count"}]
     assert json.loads(exported(env[2]).read_text())["window_days"] == 7
 
@@ -313,9 +325,9 @@ def test_private_existing_output_parent_is_accepted(env, tmp_path):
 
 
 def test_failure_after_output_is_built_leaves_nothing(env):
-    # a jq that fails only for the summary step (jq -r): the export must not be left behind
+    # a jq that fails only for the summary step (the call that takes --argjson top): the export must not be left behind
     fake = env[1] / "jq"
-    fake.write_text('#!/usr/bin/env bash\nfor a in "$@"; do [ "$a" = -r ] && exit 1; done\n'
+    fake.write_text('#!/usr/bin/env bash\nfor a in "$@"; do [ "$a" = top ] && exit 1; done\n'
                     f'exec {shutil.which("jq")} "$@"\n')
     fake.chmod(0o755)
     r = run(env, answer(GOOD))
@@ -467,3 +479,46 @@ def test_stale_temp_dirs_of_a_killed_run_are_removed_by_the_next_run(env):
     assert not stale.exists()
     assert fresh.exists() and odd.exists() and open_mode.exists()
     assert link.is_symlink() and (target / "keep").exists()
+
+
+# ---- Copilot review on PR 278 -----------------------------------------------------------------
+
+def test_curl_gets_dash_q_first_and_ignores_a_hostile_curlrc(env, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".curlrc").write_text("trace-ascii = /dev/stderr\n")
+    r = run(env, answer(GOOD), HOME=str(home), CURL_HOME=str(home))
+    assert r.returncode == 0, r.stderr
+    argv = (env[1] / "curl.argv").read_text().split("\n")
+    assert argv[0] == "-q"
+    assert not (env[1] / "curlrc.honored").exists()
+    assert TOKEN not in r.stdout + r.stderr
+
+
+def test_missing_value_sentinels_become_labels(env):
+    rows = [("5710", "(missing)", 5, "(missing)", 3), ("(missing)", "d", 5, "web01", 2)]
+    r = run(env, answer(rows))
+    assert r.returncode == 0, r.stderr
+    got = json.loads(exported(env[2]).read_text())["rows"]
+    assert {(x["rule_id"], x["description"], x["agent"]) for x in got} == {
+        ("5710", "(blank)", "(none)"), ("(missing)", "d", "web01")}
+
+
+def test_alerts_without_a_rule_level_are_refused_not_dropped(env):
+    r = run(env, answer([("1", "d", -1, "a", 4)]))      # the level sentinel: such alerts exist
+    assert r.returncode == 1 and "level" in r.stderr and exported(env[2]) is None
+
+
+@pytest.mark.parametrize("body", [
+    answer(GOOD, fields=("a", TOKEN, "c", "d", "Count")),                       # token echoed as a column name
+    answer(GOOD, fields=(TOKEN + "x", "b", "c", "d", "Count")),
+    {"results": {"A": {"frames": [TOKEN]}}},                                    # token where jq must index
+    {"results": {"A": {"frames": [{"schema": {"fields": TOKEN}, "data": {"values": [TOKEN]}}]}}},
+    TOKEN,                                                                      # not JSON at all
+])
+def test_parse_failure_never_echoes_response_text(env, body):
+    r = run(env, body if not isinstance(body, str) else '{"x": "' + body + '" nope')
+    assert r.returncode == 1 and r.stderr.startswith("wazuh-alert-export:")
+    for frag in (TOKEN, TOKEN[:12], TOKEN[-12:]):
+        assert frag not in r.stdout + r.stderr
+    assert exported(env[2]) is None

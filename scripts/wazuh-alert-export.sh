@@ -32,7 +32,7 @@
 #     The plan and scripts/deploy-grafana-alerts.py use rule.id and rule.level; rule.description,
 #     agent.name and the time field are the usual Wazuh names but were not seen in the repo;
 #   - the shape of the Grafana answer: one table frame whose columns are named after the four
-#     fields plus "Count". The script refuses any other shape and names what it saw;
+#     fields plus "Count". The script refuses any other shape (it never prints text from the response);
 #   - the terms sizes (500 rules, 3 descriptions per rule, 3 levels per description, 200 agents per
 #     level); when any aggregation reaches its size the answer may be missing buckets, so the script
 #     refuses it (judged on the raw values, before any text is cut) and writes nothing.
@@ -44,6 +44,8 @@ set -euo pipefail
 set +x
 
 MAX_ROWS=20000       # an answer of this many rows or more may have been cut short: refuse it
+MISSING_STR="(missing)"   # terms-aggregation bucket for alerts that lack a text field
+MISSING_NUM=-1           # the same for the numeric level field (refused: level must be 0 to 15)
 MAX_LEVEL=15         # Wazuh rule levels run 0 to 15
 MAX_COUNT=9007199254740991   # 2^53-1: beyond this jq arithmetic loses precision
 TERMS_RULES=500
@@ -160,16 +162,21 @@ esac
 # ---- the query: counts only, nested terms aggregation, no document fields ----------------------
 payload=$(jq -nc --arg uid "$DS_UID" --arg type "$DS_TYPE" --arg time "$F_TIME" --arg q "$LUCENE" \
     --arg f1 "$F_ID" --arg f2 "$F_DESC" --arg f3 "$F_LEVEL" --arg f4 "$F_AGENT" --arg days "$DAYS" \
-    --arg s1 "$TERMS_RULES" --arg s2 "$TERMS_DESC" --arg s3 "$TERMS_LEVEL" --arg s4 "$TERMS_AGENT" '
-  def terms($id; $f; $size): {id: $id, type: "terms", field: $f,
-    settings: {size: $size, order: "desc", orderBy: "_count", min_doc_count: "1"}};
+    --arg s1 "$TERMS_RULES" --arg s2 "$TERMS_DESC" --arg s3 "$TERMS_LEVEL" --arg s4 "$TERMS_AGENT" \
+    --arg ms "$MISSING_STR" --arg mn "$MISSING_NUM" '
+  # each aggregation is nested under the previous one (parent) and has a deliberate missing bucket, so an
+  # alert without that field is counted under a visible label instead of being dropped
+  def terms($id; $parent; $f; $size; $missing): {id: $id, type: "terms", field: $f,
+    settings: {size: $size, order: "desc", orderBy: "_count", min_doc_count: "1", missing: $missing}}
+    + (if $parent == null then {} else {parent: $parent} end);
   {from: ("now-" + $days + "d"), to: "now", queries: [{refId: "A", datasource: {type: $type, uid: $uid},
     queryType: "lucene", query: $q, timeField: $time, metrics: [{id: "1", type: "count"}],
-    bucketAggs: [terms("2"; $f1; $s1), terms("3"; $f2; $s2), terms("4"; $f3; $s3), terms("5"; $f4; $s4)]}]}')
+    bucketAggs: [terms("2"; null; $f1; $s1; $ms), terms("3"; "2"; $f2; $s2; $ms),
+      terms("4"; "3"; $f3; $s3; $mn), terms("5"; "4"; $f4; $s4; $ms)]}]}')
 
 rc=0
 resp=$(printf 'header = "Authorization: Bearer %s"\n' "$TOK" \
-    | curl -sS -K - --max-time 60 --connect-timeout 5 --proto '=http,https' \
+    | curl -q -sS -K - --max-time 60 --connect-timeout 5 --proto '=http,https' \
         --max-filesize 16777216 -H 'Content-Type: application/json' \
         --data-binary "$payload" -w '\n%{http_code}' "$BASE/api/ds/query") || rc=$?
 [ "$rc" -eq 0 ] || die "curl failed (exit $rc)"
@@ -180,65 +187,74 @@ body="${resp%$'\n'*}"
 # ---- parse: strict, one pass, sanitize every untrusted string -----------------------------------
 parsed=$(printf '%s' "$body" | jq -c --arg f1 "$F_ID" --arg f2 "$F_DESC" --arg f3 "$F_LEVEL" --arg f4 "$F_AGENT" \
     --argjson days "$DAYS" --argjson max "$MAX_ROWS" --argjson maxlevel "$MAX_LEVEL" --argjson maxcount "$MAX_COUNT" \
-    --argjson tr "$TERMS_RULES" --argjson td "$TERMS_DESC" --argjson tl "$TERMS_LEVEL" --argjson ta "$TERMS_AGENT" '
+    --argjson tr "$TERMS_RULES" --argjson td "$TERMS_DESC" --argjson tl "$TERMS_LEVEL" --argjson ta "$TERMS_AGENT" \
+    --arg ms "$MISSING_STR" '
   def clean($n): tostring
     | gsub("[\\x{0}-\\x{1f}\\x{7f}-\\x{9f}\\x{61c}\\x{200b}-\\x{200f}\\x{2028}-\\x{202e}\\x{2066}-\\x{2069}\\x{feff}]"; "")
     | .[0:$n] | if . == "" then "(blank)" else . end;
+  # Every message we raise is a fixed text carried in an object: nothing from the response is ever in it, so
+  # it is safe to print. Any other jq error is reported generically (its text can quote the response).
+  def fail($m): error({export: $m});
   def column($names; $n): ($names | index($n)) as $i
-    | if $i == null then error("the answer has no column " + ($n | clean(40))) else $i end;
-  if (type) != "object" then error("the answer is not a JSON object")
-  elif has("message") or has("error") then error("Grafana returned an error")
-  elif ((.results | type) != "object") then error("the answer has no results")
-  elif (.results | keys) != ["A"] then error("the answer results do not match the query sent")
-  elif (.results.A | has("error")) then error("the query returned an error")
-  elif ((.results.A.frames | type) != "array") then error("the answer has no frames")
+    | if $i == null then fail("the answer has no column named like one of the configured fields") else $i end;
+  def body:
+  if (type) != "object" then fail("the answer is not a JSON object")
+  elif has("message") or has("error") then fail("Grafana returned an error")
+  elif ((.results | type) != "object") then fail("the answer has no results")
+  elif (.results | keys) != ["A"] then fail("the answer results do not match the query sent")
+  elif (.results.A | has("error")) then fail("the query returned an error")
+  elif ((.results.A.frames | type) != "array") then fail("the answer has no frames")
   elif (.results.A.frames | length) == 0 then {days: $days, rows: []}
-  elif (.results.A.frames | length) != 1 then error("the answer has more than one frame")
+  elif (.results.A.frames | length) != 1 then fail("the answer has more than one frame")
   else
     .results.A.frames[0] as $fr
     | if ((($fr.schema.fields) | type) != "array") or ((($fr.data.values) | type) != "array")
          or (($fr.schema.fields | length) != ($fr.data.values | length))
          or ([$fr.data.values[] | type] | all(. == "array") | not)
          or (([$fr.data.values[] | length] | unique | length) > 1)
-      then error("the result frame is malformed")
+      then fail("the result frame is malformed")
       else ($fr.schema.fields | map(.name)) as $names
-        | if ($names | all(type == "string") | not) then error("the result frame is malformed")
+        | if ($names | all(type == "string") | not) then fail("the result frame is malformed")
           elif (($names | index($f1)) == null or ($names | index($f2)) == null or ($names | index($f3)) == null
                 or ($names | index($f4)) == null or ($names | index("Count")) == null)
-          then error("the answer columns are not the expected ones; saw: " + ($names | map(clean(30)) | join(",")))
+          then fail("the answer columns are not the expected ones; check the WAZUH_FIELD_* settings and WAZUH_EXPORT_DS_TYPE")
           else
             [column($names; $f1), column($names; $f2), column($names; $f3), column($names; $f4), column($names; "Count")] as $c
             | ($fr.data.values[0] | length) as $len
-            | if $len >= $max then error($max | tostring | "\(.) or more rows; the answer may be truncated, refusing it")
+            | if $len >= $max then fail($max | tostring | "\(.) or more rows; the answer may be truncated, refusing it")
               else
                 [range(0; $len) as $i | ($c | map($fr.data.values[.][$i]))] as $raw
                 | {days: $days, rows: [range(0; $len) as $i
                   | ($c | map($fr.data.values[.][$i])) as $v
-                  | if ($v[0] == null or ($v[0] | type) == "object" or ($v[0] | type) == "array") then error("a rule id is missing")
+                  | if ($v[0] == null or ($v[0] | type) == "object" or ($v[0] | type) == "array") then fail("a rule id is missing")
                     elif ($v[2] | type) != "number" and (($v[2] | type) != "string" or ($v[2] | test("^[0-9]{1,3}$") | not))
-                    then error("a rule level is not a number")
+                    then fail("a rule level is not a number")
                     elif ($v[4] | type) != "number" or $v[4] < 0 or $v[4] != ($v[4] | floor) or $v[4] > $maxcount
-                    then error("a count is not a whole number in the safe range")
+                    then fail("a count is not a whole number in the safe range")
                     elif ($v[2] | tonumber) < 0 or ($v[2] | tonumber) != (($v[2] | tonumber) | floor)
                          or ($v[2] | tonumber) > $maxlevel
-                    then error("a rule level is not a whole number from 0 to " + ($maxlevel | tostring))
+                    then fail("a rule level is not a whole number from 0 to " + ($maxlevel | tostring))
                     else {rule_id: ($v[0] | clean(40)),
-                          description: (if $v[1] == null then "(blank)" else ($v[1] | clean(200)) end),
+                          description: (if $v[1] == null or $v[1] == $ms then "(blank)" else ($v[1] | clean(200)) end),
                           level: ($v[2] | tonumber),
-                          agent: (if $v[3] == null or $v[3] == "" then "(none)" else ($v[3] | clean(80)) end),
+                          agent: (if $v[3] == null or $v[3] == "" or $v[3] == $ms then "(none)" else ($v[3] | clean(80)) end),
                           count: $v[4]} end]}
-                  | if ([.rows[].count] | add) > $maxcount then error("the total count is beyond the safe range") else . end
+                  | if ([.rows[].count] | add) > $maxcount then fail("the total count is beyond the safe range") else . end
                   # saturation is judged on the raw bucket values, before any text is cut short
                   | if (($raw | map(.[0] | tostring) | unique | length) >= $tr)
                        or ($raw | group_by(.[0] | tostring) | any(([.[] | .[1] | tostring] | unique | length) >= $td))
                        or ($raw | group_by([(.[0] | tostring), (.[1] | tostring)]) | any(([.[] | .[2] | tostring] | unique | length) >= $tl))
                        or ($raw | group_by([(.[0] | tostring), (.[1] | tostring), (.[2] | tostring)]) | any(([.[] | .[3] | tostring] | unique | length) >= $ta))
-                    then error("the answer reached an aggregation size limit (rules, descriptions, levels or agents); counts would be incomplete, refusing it")
+                    then fail("the answer reached an aggregation size limit (rules, descriptions, levels or agents); counts would be incomplete, refusing it")
                     else . end
               end
           end
       end
-  end' 2>&1) || die "could not read the Grafana answer: $(printf '%s' "$parsed" | head -c 300 | tr -d '[:cntrl:]')"
+  end;
+  try body catch (if type == "object" and (.export | type) == "string" then {export_error: .export}
+                  else {export_error: "the answer could not be read as the expected table"} end)' 2> /dev/null) || die "could not read the Grafana answer (it is not valid JSON, or not the expected shape)"
+emsg=$(printf '%s' "$parsed" | jq -r '.export_error // empty') || die "could not read the Grafana answer"
+[ -z "$emsg" ] || die "could not read the Grafana answer: $emsg"
 
 nrows=$(printf '%s' "$parsed" | jq '.rows | length')
 [ "$nrows" -gt 0 ] || die "no Wazuh alerts in the last $DAYS days for this query (check WAZUH_DS_UID, the field names and WAZUH_EXPORT_QUERY)"

@@ -69,12 +69,23 @@ line and do not take it from a file or a shared shell profile you do not control
 
 - The datasource uid and type, the field names (`rule.description`, `agent.name` and the time field are the
   usual Wazuh names but are not confirmed in this repo) and the shape of the answer (one table frame with the
-  four fields plus `Count`). If a name is wrong the script says which column it did not find; set the
-  variables above and run again.
+  four fields plus `Count`). If a name is wrong the script says the answer columns are not the expected
+  ones; set the variables above and run again. Error lines never quote text from the response (a hostile or
+  misconfigured endpoint could put the token in it), so they are fixed sentences.
 - The terms sizes (500 rules, 3 descriptions per rule, 3 levels per description, 200 agents per rule,
   description and level) are fixed in the script and recorded in the JSON (`terms_sizes`). If an aggregation
   reaches its size, buckets may be missing, so the script refuses the answer and writes nothing (judged on the
   raw values, before any text is cut short). Narrow the window or add a `WAZUH_EXPORT_QUERY` filter and run again.
+- The query nests the four terms aggregations in order (rule id, then description under it, level under that,
+  agent under that) by listing them in that order and giving each one a `parent` field naming the one before.
+  That is how the Grafana OpenSearch query model is understood here, but the `parent` field name and the
+  exact table shape Grafana returns for it were not checked against a live Grafana. Each aggregation also
+  carries a `missing` bucket (`(missing)` for text fields, `-1` for the level) so an alert lacking a field is
+  counted, not dropped: a missing agent shows as `(none)`, a missing description as `(blank)`, a missing rule
+  id stays `(missing)`, and an alert with no level makes the script refuse the answer (levels are 0 to 15).
+  Whether the live datasource honors `missing` for these field types is also unverified.
+- curl is started with `-q` as its first option, so a `.curlrc` in your home folder (for example one that
+  turns on tracing) is ignored, as in `scripts/secure-curl.sh`.
 - The first live run is the verification. Record the result in issue #225.
 
 ## Next stages (not part of this script)
