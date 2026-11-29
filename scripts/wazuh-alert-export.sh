@@ -44,7 +44,11 @@ set -euo pipefail
 set +x
 
 MAX_ROWS=20000       # an answer of this many rows or more may have been cut short: refuse it
-MISSING_STR="(missing)"   # terms-aggregation bucket for alerts that lack a text field
+# Reserved text the missing-value bucket of the text fields carries. It is never shown: a row built from it is
+# flagged (rule_id_missing, description_missing, agent_missing) so it stays apart from a real value that merely
+# looks like a display label such as "(blank)" or "(none)". Residual: OpenSearch merges the bucket with a
+# real value equal to this reserved text, which no real Wazuh field is expected to hold.
+MISSING_STR="__wazuh_export_missing__"
 MISSING_NUM=-1           # the same for the numeric level field (refused: level must be 0 to 15)
 MAX_LEVEL=15         # Wazuh rule levels run 0 to 15
 MAX_COUNT=9007199254740991   # 2^53-1: beyond this jq arithmetic loses precision
@@ -234,10 +238,12 @@ parsed=$(printf '%s' "$body" | jq -c --arg f1 "$F_ID" --arg f2 "$F_DESC" --arg f
                     elif ($v[2] | tonumber) < 0 or ($v[2] | tonumber) != (($v[2] | tonumber) | floor)
                          or ($v[2] | tonumber) > $maxlevel
                     then fail("a rule level is not a whole number from 0 to " + ($maxlevel | tostring))
-                    else {rule_id: ($v[0] | clean(40)),
-                          description: (if $v[1] == null or $v[1] == $ms then "(blank)" else ($v[1] | clean(200)) end),
+                    else ($v[0] == $ms) as $mi | ($v[1] == null or $v[1] == "" or $v[1] == $ms) as $md
+                         | ($v[3] == null or $v[3] == "" or $v[3] == $ms) as $ma
+                    | {rule_id: (if $mi then "(missing)" else ($v[0] | clean(40)) end), rule_id_missing: $mi,
+                          description: (if $md then "(blank)" else ($v[1] | clean(200)) end), description_missing: $md,
                           level: ($v[2] | tonumber),
-                          agent: (if $v[3] == null or $v[3] == "" or $v[3] == $ms then "(none)" else ($v[3] | clean(80)) end),
+                          agent: (if $ma then "(none)" else ($v[3] | clean(80)) end), agent_missing: $ma,
                           count: $v[4]} end]}
                   | if ([.rows[].count] | add) > $maxcount then fail("the total count is beyond the safe range") else . end
                   # saturation is judged on the raw bucket values, before any text is cut short
@@ -282,16 +288,16 @@ OUT_FILE="$TMP_DIR/alert-counts.json"
 printf '%s' "$parsed" | jq --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson tr "$TERMS_RULES" --argjson td "$TERMS_DESC" --argjson tl "$TERMS_LEVEL" --argjson ta "$TERMS_AGENT" '
   {exported_at: $at, window_days: .days, total: ([.rows[].count] | add),
    terms_sizes: {rules: $tr, descriptions: $td, levels: $tl, agents: $ta},
-   rows: (.rows | sort_by(-.count, .rule_id, .agent))}' > "$OUT_FILE" || die "could not write $OUT_FILE"
+   rows: (.rows | sort_by(-.count, .rule_id, .agent, .rule_id_missing, .description_missing, .agent_missing))}' > "$OUT_FILE" || die "could not write $OUT_FILE"
 chmod 600 "$OUT_FILE"
 
 # ---- print counts and names only ----------------------------------------------------------------
 summary=$(jq -r --argjson top "$TOP_RULES" '
   def pad($w): . + (" " * ([$w - length, 0] | max));
   def rpad($w): (" " * ([$w - length, 0] | max)) + .;
-  (.rows | group_by(.rule_id) | map({id: .[0].rule_id, level: (max_by(.count).level), n: (map(.count) | add),
-     agents: (map(.agent) | unique | length), d: (max_by(.count).description)}) | sort_by(-.n, .id)) as $r
-  | ([.rows[].agent] | unique | length) as $na
+  (.rows | group_by([.rule_id, .rule_id_missing]) | map({id: .[0].rule_id, level: (max_by(.count).level), n: (map(.count) | add),
+     agents: (map([.agent, .agent_missing]) | unique | length), d: (max_by(.count).description)}) | sort_by(-.n, .id)) as $r
+  | ([.rows[] | [.agent, .agent_missing]] | unique | length) as $na
   | "window: last \(.window_days) days",
     "alerts: \(.total)",
     "rules: \($r | length)",

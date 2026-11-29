@@ -80,9 +80,12 @@ line and do not take it from a file or a shared shell profile you do not control
   agent under that) by listing them in that order and giving each one a `parent` field naming the one before.
   That is how the Grafana OpenSearch query model is understood here, but the `parent` field name and the
   exact table shape Grafana returns for it were not checked against a live Grafana. Each aggregation also
-  carries a `missing` bucket (`(missing)` for text fields, `-1` for the level) so an alert lacking a field is
-  counted, not dropped: a missing agent shows as `(none)`, a missing description as `(blank)`, a missing rule
-  id stays `(missing)`, and an alert with no level makes the script refuse the answer (levels are 0 to 15).
+  carries a `missing` bucket (a reserved text, `__wazuh_export_missing__`, for text fields; `-1` for the level) so an
+  alert lacking a field is counted, not dropped. Rows built from it carry `rule_id_missing`,
+  `description_missing` and `agent_missing` booleans (shown as `(missing)`, `(blank)`, `(none)`), so they stay
+  apart from a real value that is literally named `(blank)` or `(none)`; an empty description or agent counts
+  as missing too. An alert with no level makes the script refuse the answer (levels are 0 to 15). Residual:
+  OpenSearch merges the missing bucket with a real value equal to the reserved text; none is expected.
   Whether the live datasource honors `missing` for these field types is also unverified.
 - curl is started with `-q` as its first option, so a `.curlrc` in your home folder (for example one that
   turns on tracing) is ignored, as in `scripts/secure-curl.sh`.
