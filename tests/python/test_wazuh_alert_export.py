@@ -38,6 +38,7 @@ printf '%s\n' "$@" > "$FAKE_DIR/doppler.argv"
 if [ -n "${FAKE_DOPPLER_FAIL:-}" ]; then echo "not logged in" >&2; exit 1; fi
 cat "$FAKE_DIR/token.txt"
 '''
+SENT = "__wazuh_export_missing__"   # the reserved text the script asks OpenSearch to use for a missing value
 FIELDS = ("rule.id", "rule.description", "rule.level", "agent.name", "Count")
 
 
@@ -120,7 +121,7 @@ def test_query_payload_is_read_only_aggregation(env):
     assert [a.get("parent") for a in aggs] == [None, aggs[0]["id"], aggs[1]["id"], aggs[2]["id"]]
     assert len({a["id"] for a in aggs}) == 4
     # a deliberate missing-value bucket for every dimension, so no alert is silently dropped
-    assert [a["settings"]["missing"] for a in aggs] == ["(missing)", "(missing)", "-1", "(missing)"]
+    assert [a["settings"]["missing"] for a in aggs] == [SENT, SENT, "-1", SENT]
     assert q["metrics"] == [{"id": "1", "type": "count"}]
     assert json.loads(exported(env[2]).read_text())["window_days"] == 7
 
@@ -221,6 +222,15 @@ def test_curl_failure_fails_closed(env):
 def test_http_error_fails_closed(env):
     r = run(env, answer(GOOD), FAKE_CURL_CODE="401")
     assert r.returncode == 1 and "HTTP 401" in r.stderr and exported(env[2]) is None
+
+
+@pytest.mark.parametrize("code", ["401", "500"])
+def test_http_error_body_with_the_token_is_never_echoed(env, code):
+    body = json.dumps({"message": f"bad credentials: Bearer {TOKEN}", "echo": TOKEN})
+    r = run(env, body, FAKE_CURL_CODE=code)
+    assert r.returncode == 1 and f"HTTP {code}" in r.stderr and exported(env[2]) is None
+    for frag in (TOKEN, TOKEN[:12], TOKEN[-12:], "bad credentials"):
+        assert frag not in r.stdout + r.stderr
 
 
 @pytest.mark.parametrize("body", [
@@ -495,13 +505,28 @@ def test_curl_gets_dash_q_first_and_ignores_a_hostile_curlrc(env, tmp_path):
     assert TOKEN not in r.stdout + r.stderr
 
 
-def test_missing_value_sentinels_become_labels(env):
-    rows = [("5710", "(missing)", 5, "(missing)", 3), ("(missing)", "d", 5, "web01", 2)]
+def test_missing_values_are_flagged_and_stay_distinct_from_real_values(env):
+    # real values that look like the display labels must not merge with genuinely missing ones
+    rows = [("1", SENT, 5, SENT, 7), ("1", "(blank)", 5, "(none)", 11), ("2", "(missing)", 5, "(missing)", 13),
+            (SENT, "d", 5, "web01", 2), ("(missing)", "d", 5, "web01", 3)]
     r = run(env, answer(rows))
     assert r.returncode == 0, r.stderr
     got = json.loads(exported(env[2]).read_text())["rows"]
-    assert {(x["rule_id"], x["description"], x["agent"]) for x in got} == {
-        ("5710", "(blank)", "(none)"), ("(missing)", "d", "web01")}
+    key = {(x["rule_id"], x["rule_id_missing"], x["description"], x["description_missing"],
+            x["agent"], x["agent_missing"]): x["count"] for x in got}
+    assert key == {
+        ("1", False, "(blank)", True, "(none)", True): 7,
+        ("1", False, "(blank)", False, "(none)", False): 11,
+        ("2", False, "(missing)", False, "(missing)", False): 13,
+        ("(missing)", True, "d", False, "web01", False): 2,
+        ("(missing)", False, "d", False, "web01", False): 3}
+
+
+def test_empty_description_and_agent_count_as_missing(env):
+    r = run(env, answer([("1", None, 5, "", 2)]))
+    assert r.returncode == 0, r.stderr
+    x = json.loads(exported(env[2]).read_text())["rows"][0]
+    assert x["description_missing"] is True and x["agent_missing"] is True
 
 
 def test_alerts_without_a_rule_level_are_refused_not_dropped(env):
