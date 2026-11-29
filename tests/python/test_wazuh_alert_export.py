@@ -7,6 +7,7 @@ the exported file. WZ_SCRIPT_UNDER_TEST points the same tests at a mutated copy,
 """
 import json
 import os
+import shutil
 import stat
 import subprocess
 
@@ -239,10 +240,19 @@ def test_empty_result_is_reported_not_exported(env):
     assert r.returncode == 1 and "no Wazuh alerts" in r.stderr and exported(env[2]) is None
 
 
-def test_too_many_rows_refuses_truncated_export(env):
-    rows = [(str(i), "d", 5, "a", 1) for i in range(20001)]
+@pytest.mark.parametrize("n", [20000, 20001])
+def test_too_many_rows_refuses_truncated_export(env, n):
+    # exactly the cap can be the truncation boundary, so it is refused too
+    rows = [(str(i), "d", 5, "a", 1) for i in range(n)]
     r = run(env, answer(rows))
     assert r.returncode == 1 and "truncated" in r.stderr and exported(env[2]) is None
+
+
+def test_just_under_the_row_cap_is_accepted(env):
+    rows = [(str(i), "d", 5, "a", 1) for i in range(19999)]
+    r = run(env, answer(rows))
+    assert r.returncode == 0, r.stderr
+    assert json.loads(exported(env[2]).read_text())["total"] == 19999
 
 
 def test_missing_agent_shown_as_none(env):
@@ -264,3 +274,97 @@ def test_unknown_argument_refused(env):
     p = subprocess.run(["bash", SCRIPT, "--x"], capture_output=True, text=True, env=env[0],
                        stdin=subprocess.DEVNULL, timeout=30, check=False)
     assert p.returncode == 1 and "usage" in p.stderr
+
+
+# ---- Daybreak round 1 -------------------------------------------------------------------------
+
+def test_symlinked_output_parent_refused(env, tmp_path):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    for parent in (link, link / "sub"):
+        r = run(env, answer(GOOD), WAZUH_EXPORT_DIR=str(parent))
+        assert r.returncode == 1 and "symlink" in r.stderr
+        assert not (env[1] / "doppler.argv").exists()
+    assert list(real.iterdir()) == []
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o707, 0o777])
+def test_shared_writable_output_parent_refused(env, tmp_path, mode):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(mode)
+    r = run(env, answer(GOOD), WAZUH_EXPORT_DIR=str(shared))
+    assert r.returncode == 1 and "writable" in r.stderr
+    assert list(shared.iterdir()) == []
+
+
+def test_relative_output_parent_refused(env):
+    r = run(env, answer(GOOD), WAZUH_EXPORT_DIR="rel/dir")
+    assert r.returncode == 1 and "absolute" in r.stderr
+
+
+def test_private_existing_output_parent_is_accepted(env, tmp_path):
+    mine = tmp_path / "mine"
+    mine.mkdir(mode=0o700)
+    r = run(env, answer(GOOD), WAZUH_EXPORT_DIR=str(mine))
+    assert r.returncode == 0, r.stderr
+
+
+def test_failure_after_output_is_built_leaves_nothing(env):
+    # a jq that fails only for the summary step (jq -r): the export must not be left behind
+    fake = env[1] / "jq"
+    fake.write_text('#!/usr/bin/env bash\nfor a in "$@"; do [ "$a" = -r ] && exit 1; done\n'
+                    f'exec {shutil.which("jq")} "$@"\n')
+    fake.chmod(0o755)
+    r = run(env, answer(GOOD))
+    assert r.returncode == 1 and "could not format" in r.stderr
+    out = env[2]
+    assert out.exists() and list(out.iterdir()) == []
+
+
+def test_description_aggregation_limit_warns(env):
+    rows = [("1", f"description-{c}", 1 + i, "agent", 10 - i) for i, c in enumerate("abc")]
+    r = run(env, answer(rows))
+    assert r.returncode == 0 and "WARNING" in r.stdout and "incomplete" in r.stdout
+
+
+def test_level_aggregation_limit_warns(env):
+    rows = [("1", "same", lvl, "agent", 10) for lvl in (3, 4, 5)]
+    r = run(env, answer(rows))
+    assert r.returncode == 0 and "WARNING" in r.stdout
+
+
+def test_below_aggregation_limits_no_warning(env):
+    rows = [("1", "a", 3, "agent", 10), ("1", "b", 3, "agent", 5), ("2", "c", 3, "agent", 1), ("2", "c", 4, "agent", 1)]
+    r = run(env, answer(rows))
+    assert r.returncode == 0 and "WARNING" not in r.stdout
+
+
+@pytest.mark.parametrize("bad", [
+    answer([("1", "d", 16, "a", 1)]),                           # level above Wazuh's 0-15
+    answer([("1", "d", "99", "a", 1)]),
+    answer([("1", "d", 5, "a", 9007199254740992)]),             # count beyond 2^53-1
+    answer([("1", "d", 5, "a", 9007199254740993)]),
+])
+def test_out_of_range_numbers_refused(env, bad):
+    r = run(env, bad)
+    assert r.returncode == 1 and exported(env[2]) is None
+
+
+def test_huge_exponent_number_refused(env):
+    body = json.dumps(answer([("1", "d", 5, "a", 1)])).replace("[1]]", "[1e999]]")
+    assert "1e999" in body
+    r = run(env, body)
+    assert r.returncode == 1 and exported(env[2]) is None
+
+
+def test_total_beyond_safe_integer_refused(env):
+    r = run(env, answer([("1", "d", 5, "a", 5 * 10**15), ("2", "d", 5, "a", 5 * 10**15)]))
+    assert r.returncode == 1 and exported(env[2]) is None
+
+
+def test_numbers_at_the_bounds_are_accepted(env):
+    r = run(env, answer([("1", "d", 15, "a", 9007199254740991), ("2", "d", 0, "a", 0)]))
+    assert r.returncode == 0, r.stderr

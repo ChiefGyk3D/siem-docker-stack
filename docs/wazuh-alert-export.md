@@ -30,9 +30,13 @@ Connections, Data sources (the uid is in the address of the Wazuh data source pa
   (folder mode 0700, file mode 0600, outside the repo; keep it out of git). Each row has `rule_id`,
   `description`, `level`, `agent` and `count`. Rule and agent names are untrusted text: control, bidi and
   zero-width characters are stripped and long text is cut before it is printed or stored.
-- Nothing is written when anything goes wrong. The script exits 1 with one line on stderr for: a missing or
-  empty token, a curl failure or timeout (60 s), a non-200 answer, a malformed or unexpected answer, an
-  empty result, or more than 20000 rows (a truncated answer is refused, never exported).
+- Nothing is left behind when anything goes wrong: the export is built in a private temporary folder and
+  renamed into place only after every step worked. The script exits 1 with one line on stderr for: a
+  missing or empty token, a curl failure or timeout (60 s), a non-200 answer, a malformed or unexpected
+  answer, an empty result, 20000 or more rows (the answer may be truncated, so it is refused, never
+  exported), a rule level outside 0 to 15, or a count (or total) above 2^53-1.
+- The output parent folder (`WAZUH_EXPORT_DIR`) must be an absolute path with no symlink in it and, once it
+  exists, a directory you own that is not group or world writable. Anything else is refused.
 
 ## Settings (environment)
 
@@ -59,8 +63,8 @@ line and do not take it from a file or a shared shell profile you do not control
   usual Wazuh names but are not confirmed in this repo) and the shape of the answer (one table frame with the
   four fields plus `Count`). If a name is wrong the script says which column it did not find; set the
   variables above and run again.
-- The terms sizes (500 rules, 200 agents) are fixed in the script. If the answer reaches them the script
-  prints a WARNING that counts may be incomplete.
+- The terms sizes (500 rules, 3 descriptions per rule, 3 levels per description, 200 agents) are fixed in
+  the script. If the answer reaches any of them the script prints a WARNING that counts may be incomplete.
 - The first live run is the verification. Record the result in issue #225.
 
 ## Next stages (not part of this script)

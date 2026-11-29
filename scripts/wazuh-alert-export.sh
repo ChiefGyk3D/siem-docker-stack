@@ -18,7 +18,7 @@
 #   - Read-only: one POST that only runs an aggregation query. The address comes from the
 #     environment (GRAFANA_BASE_URL); https is always accepted, plain http only for loopback or
 #     with WAZUH_EXPORT_ALLOW_HTTP=1 (a private network you trust).
-#   - Fails closed with a clear message on any error (nothing is written on failure). Bounded
+#   - Fails closed with a clear message on any error (nothing is left behind on failure: the export is built in a temporary folder and renamed into place last). Bounded
 #     runtime (curl --max-time, --max-filesize) and bounded result size (MAX_ROWS).
 #   - Rule names, descriptions and agent names are untrusted text: control, bidi, zero-width and C1
 #     characters are stripped, and the text is cut short, before it is printed or stored.
@@ -42,7 +42,9 @@ set -euo pipefail
 # inherited SHELLOPTS=xtrace before anything secret is read.
 set +x
 
-MAX_ROWS=20000       # more rows than this means the answer was cut short: refuse it
+MAX_ROWS=20000       # an answer of this many rows or more may have been cut short: refuse it
+MAX_LEVEL=15         # Wazuh rule levels run 0 to 15
+MAX_COUNT=9007199254740991   # 2^53-1: beyond this jq arithmetic loses precision
 TERMS_RULES=500
 TERMS_DESC=3
 TERMS_LEVEL=3
@@ -110,6 +112,28 @@ OUT_PARENT="${WAZUH_EXPORT_DIR-${HOME:?HOME is not set}/.local/share/siem-docker
 OUT_DIR="$OUT_PARENT/wazuh-export-$STAMP"
 [ ! -e "$OUT_DIR" ] || die "$OUT_DIR already exists; not reusing it"
 
+# The output parent must be an absolute path with no symlink in it and, once it exists, a real
+# directory that only this user can write to (no group or world write), so nobody else can swap
+# the export folder or redirect the write.
+check_parent() {
+    local p="$OUT_PARENT" part acc="" perm
+    [[ "$p" == /* ]] || die "WAZUH_EXPORT_DIR must be an absolute path"
+    local IFS=/
+    for part in $p; do
+        [ -n "$part" ] || continue
+        acc="$acc/$part"
+        if [ -L "$acc" ]; then die "$acc is a symlink; refusing it in the output path"; fi
+        [ -e "$acc" ] || break
+    done
+    if [ -e "$p" ]; then
+        [ -d "$p" ] || die "$p is not a directory"
+        [ -O "$p" ] || die "$p is not owned by you"
+        perm=$(LC_ALL=C ls -ld -- "$p")
+        [ "${perm:5:1}" != w ] && [ "${perm:8:1}" != w ] || die "$p is group or world writable; use a private folder"
+    fi
+}
+check_parent
+
 # ---- the token ----------------------------------------------------------------------------------
 TOK=$(doppler secrets get GRAFANA_VIEWER_TOKEN --plain --project homelab --config prd_network 2> /dev/null) \
     || die "could not read the token from the secret manager"
@@ -140,7 +164,7 @@ body="${resp%$'\n'*}"
 
 # ---- parse: strict, one pass, sanitize every untrusted string -----------------------------------
 parsed=$(printf '%s' "$body" | jq -c --arg f1 "$F_ID" --arg f2 "$F_DESC" --arg f3 "$F_LEVEL" --arg f4 "$F_AGENT" \
-    --argjson days "$DAYS" --argjson max "$MAX_ROWS" '
+    --argjson days "$DAYS" --argjson max "$MAX_ROWS" --argjson maxlevel "$MAX_LEVEL" --argjson maxcount "$MAX_COUNT" '
   def clean($n): tostring
     | gsub("[\\x{0}-\\x{1f}\\x{7f}-\\x{9f}\\x{61c}\\x{200b}-\\x{200f}\\x{2028}-\\x{202e}\\x{2066}-\\x{2069}\\x{feff}]"; "")
     | .[0:$n] | if . == "" then "(blank)" else . end;
@@ -169,22 +193,24 @@ parsed=$(printf '%s' "$body" | jq -c --arg f1 "$F_ID" --arg f2 "$F_DESC" --arg f
           else
             [column($names; $f1), column($names; $f2), column($names; $f3), column($names; $f4), column($names; "Count")] as $c
             | ($fr.data.values[0] | length) as $len
-            | if $len > $max then error("more than " + ($max | tostring) + " rows; the answer is truncated, refusing it")
+            | if $len >= $max then error($max | tostring | "\(.) or more rows; the answer may be truncated, refusing it")
               else
                 {days: $days, rows: [range(0; $len) as $i
                   | ($c | map($fr.data.values[.][$i])) as $v
                   | if ($v[0] == null or ($v[0] | type) == "object" or ($v[0] | type) == "array") then error("a rule id is missing")
                     elif ($v[2] | type) != "number" and (($v[2] | type) != "string" or ($v[2] | test("^[0-9]{1,3}$") | not))
                     then error("a rule level is not a number")
-                    elif ($v[4] | type) != "number" or $v[4] < 0 or $v[4] != ($v[4] | floor)
-                    then error("a count is not a whole number")
+                    elif ($v[4] | type) != "number" or $v[4] < 0 or $v[4] != ($v[4] | floor) or $v[4] > $maxcount
+                    then error("a count is not a whole number in the safe range")
                     elif ($v[2] | tonumber) < 0 or ($v[2] | tonumber) != (($v[2] | tonumber) | floor)
-                    then error("a rule level is not a whole number")
+                         or ($v[2] | tonumber) > $maxlevel
+                    then error("a rule level is not a whole number from 0 to " + ($maxlevel | tostring))
                     else {rule_id: ($v[0] | clean(40)),
                           description: (if $v[1] == null then "(blank)" else ($v[1] | clean(200)) end),
                           level: ($v[2] | tonumber),
                           agent: (if $v[3] == null or $v[3] == "" then "(none)" else ($v[3] | clean(80)) end),
                           count: $v[4]} end]}
+                  | if ([.rows[].count] | add) > $maxcount then error("the total count is beyond the safe range") else . end
               end
           end
       end
@@ -196,9 +222,13 @@ nrows=$(printf '%s' "$parsed" | jq '.rows | length')
 # ---- write the private file (only after the whole answer was accepted) --------------------------
 umask 077
 mkdir -p "$OUT_PARENT" || die "could not create $OUT_PARENT"
-mkdir "$OUT_DIR" || die "could not create $OUT_DIR"
-chmod 700 "$OUT_DIR"
-OUT_FILE="$OUT_DIR/alert-counts.json"
+check_parent
+# Build everything in a private temporary folder next to the final one and rename it into place only
+# after every step has worked, so a failure leaves nothing behind.
+TMP_DIR=$(mktemp -d "$OUT_PARENT/.wazuh-export-tmp.XXXXXX") || die "could not create a temporary folder in $OUT_PARENT"
+trap '[ -z "${TMP_DIR-}" ] || rm -rf -- "$TMP_DIR"' EXIT
+chmod 700 "$TMP_DIR"
+OUT_FILE="$TMP_DIR/alert-counts.json"
 printf '%s' "$parsed" | jq --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson tr "$TERMS_RULES" --argjson ta "$TERMS_AGENT" '
   {exported_at: $at, window_days: .days, total: ([.rows[].count] | add),
    terms_sizes: {rules: $tr, agents: $ta},
@@ -206,7 +236,8 @@ printf '%s' "$parsed" | jq --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson t
 chmod 600 "$OUT_FILE"
 
 # ---- print counts and names only ----------------------------------------------------------------
-summary=$(jq -r --argjson top "$TOP_RULES" --argjson tr "$TERMS_RULES" --argjson ta "$TERMS_AGENT" '
+summary=$(jq -r --argjson top "$TOP_RULES" --argjson tr "$TERMS_RULES" --argjson ta "$TERMS_AGENT" \
+    --argjson td "$TERMS_DESC" --argjson tl "$TERMS_LEVEL" '
   def pad($w): . + (" " * ([$w - length, 0] | max));
   def rpad($w): (" " * ([$w - length, 0] | max)) + .;
   (.rows | group_by(.rule_id) | map({id: .[0].rule_id, level: (max_by(.count).level), n: (map(.count) | add),
@@ -218,7 +249,9 @@ summary=$(jq -r --argjson top "$TOP_RULES" --argjson tr "$TERMS_RULES" --argjson
     "agents: \($na)",
     "per level: " + ([.rows | group_by(.level)[] | "L\(.[0].level)=\(map(.count) | add)"] | join(" ")),
     (if ($r | length) >= $tr or $na >= $ta
-     then "WARNING: the answer reached the rule or agent size limit; counts may be incomplete" else empty end),
+        or (.rows | group_by(.rule_id) | any(([.[].description] | unique | length) >= $td))
+        or (.rows | group_by([.rule_id, .description]) | any(([.[].level] | unique | length) >= $tl))
+     then "WARNING: the answer reached a rule, description, level or agent size limit; counts may be incomplete" else empty end),
     "",
     ([{id: "RULE", level: "LEVEL", n: "ALERTS", agents: "AGENTS", d: "DESCRIPTION"}]
       + ($r[:$top] | map(.level |= tostring | .n |= tostring | .agents |= tostring))) as $t
@@ -227,6 +260,10 @@ summary=$(jq -r --argjson top "$TOP_RULES" --argjson tr "$TERMS_RULES" --argjson
     | ($t[] | [(.id | pad($wi)), (.level | pad($wl)), (.n | rpad($wn)), (.agents | rpad($wa)), .d[0:60]] | join("  ")),
     (if ($r | length) > $top then "... \($r | length) rules in total; the file has all of them" else empty end)' "$OUT_FILE") \
     || die "could not format the export"
+[ ! -e "$OUT_DIR" ] || die "$OUT_DIR appeared meanwhile; not reusing it"
+mv -T -- "$TMP_DIR" "$OUT_DIR" || die "could not move the export into place"
+TMP_DIR=""
+OUT_FILE="$OUT_DIR/alert-counts.json"
 printf '%s\n' "$summary"
 echo
 echo "exported to: $OUT_FILE"
