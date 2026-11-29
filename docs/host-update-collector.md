@@ -107,8 +107,16 @@ This covers issue #233.
 paused until the collector's output reaches InfluxDB (how it gets there is not decided yet): "Host
 apt package lists stale" fires when `host_update_lists_age_seconds` is over 172800 (2 days, the
 warning before the 3-day hard failure), and "Host update check failing or stale" fires on
-`host_update_check_success` of 0 or no data for 6 hours, which is what a list older than the maximum
-or a missing stamp look like (the failing run prints no age). Both are P2, phone off.
+`host_update_check_success` of 0, which is what a list older than the maximum or a missing stamp
+look like (the failing run prints no age). Both are P2, phone off.
+
+**Limit.** Both rules group by host, so they detect problems on hosts that still report. A host that
+stops reporting entirely drops out of the query and is not detected (not detected per host):
+no-data alerting fires only when no host at all returns data. A per-host absence rule is an open
+follow-up (not part of this issue).
+
+To deploy the rules, stage `update-alert-rules-host.yml` with the other alerting files;
+`grafana-deploy.py` has it in `OPTIONAL_FILES` (deployed when staged, skipped when absent).
 
 **Hosts without the stamp.** The age check needs the stamp, so a healthy host that has periodic
 updates disabled (`APT::Periodic::Update-Package-Lists "0"`) and never wrote the stamp **fails
@@ -132,7 +140,7 @@ host_update_check_success,host=web-1,tier=critical value=0i
 (untagged when the label or tier is itself invalid), writes a reason to stderr and exits 1. An EXIT
 trap prints the same line on any unexpected internal error (for example a shell arithmetic error), so
 a crash never goes silent. It never prints zero-valued update metrics after a failure. An exec runner may drop the output of a command
-that exits non-zero, so alert on missing data as well as on `host_update_check_success == 0`.
+that exits non-zero, so alert on missing data as well as on `host_update_check_success == 0` (the shipped rules cover missing data only when every host is silent; see the limit above).
 
 ## First-seen state
 

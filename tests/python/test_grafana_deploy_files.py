@@ -912,3 +912,15 @@ def test_runbook_documents_issue_53_grafana_changes():
                    "docker restart grafana", "may not re-read"):
         assert needle in text, needle
     assert "—" not in text
+
+def test_host_rule_file_is_optional_and_deployed_when_staged(gd, env, capsys, monkeypatch):  # issue #233
+    _influx(gd, monkeypatch)
+    host = "update-alert-rules-host.yml"
+    assert host in gd.OPTIONAL_FILES and host not in gd.FILES
+    code, out, _ = run(gd, capsys, ["--apply"])
+    assert code == 0 and not (env.alert / host).exists()
+    src = (REPO_ROOT / "docker" / "grafana" / "provisioning" / "alerting" / host).read_text(encoding="utf-8")
+    (env.stage / host).write_text(src, encoding="utf-8")
+    (env.stage / host).chmod(0o644)
+    code, out, _ = run(gd, capsys, ["--apply"])
+    assert code == 0 and (env.alert / host).read_text(encoding="utf-8") == src

@@ -101,3 +101,17 @@ def test_the_threshold_check_bites_on_a_wrong_value():
     # negative case: a rule at 259200 (3 days, equal to the hard failure) would never warn first
     bad = {"evaluator": {"type": "gt", "params": [259200]}}
     assert bad["evaluator"] != _data(_rules()[STALE], "C")["model"]["conditions"][0]["evaluator"]
+
+
+def test_docs_and_rule_state_the_per_host_limit_truthfully():
+    # the rules group by host: a host that stops reporting leaves the query, so noDataState only
+    # fires when NO host reports. Neither the rule text nor the docs may promise otherwise.
+    rules = _rules()
+    desc = rules[STALE]["annotations"]["description"].lower()
+    assert "still report" in desc
+    flat = " ".join(DOC.read_text(encoding="utf-8").split()).lower()
+    assert "stops reporting" in flat and "not detected" in flat
+    for r in rules.values():
+        assert "6 hours" not in r["annotations"]["summary"], r["title"]
+    text = RULES.read_text(encoding="utf-8")
+    assert "a host that stopped reporting must not look healthy" not in text

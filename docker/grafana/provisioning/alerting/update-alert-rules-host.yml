@@ -17,9 +17,13 @@
 # To enable: set isPaused to false and restart Grafana, or unpause in the UI (a UI change is
 # overwritten by the file on the next provisioning run).
 #
-# Missing data and a failing query alert (noDataState and execErrState Alerting): a host that
-# stopped reporting must not look healthy. Both rules are quiet (P2 warning, phone false), as
-# the other pending-update health rules; repeat intervals come from the notification policy.
+# LIMIT: both queries group by host. A host that stops reporting entirely drops out of the result,
+# so the rules do NOT alert for that one host. noDataState Alerting fires only when no host at all
+# returns data (and a failing query fires execErrState Alerting). The rules therefore detect stale
+# lists on hosts that still report, and a failing check on hosts that still report it. Detecting a
+# single host that went silent needs a separate per-host absence rule and is an open follow-up.
+# Both rules are quiet (P2 warning, phone false), as the other pending-update health rules;
+# repeat intervals come from the notification policy.
 apiVersion: 1
 
 groups:
@@ -56,7 +60,7 @@ groups:
         isPaused: true
         annotations:
           summary: "The apt package lists of host {{ $labels.host }} are over 2 days old"
-          description: "The pending update count of this host is read from lists that are no longer fresh, so it may be too low. Check that apt-daily.timer is running and that apt-get update succeeds on the host. The collector fails closed at 3 days."
+          description: "Detected for hosts that still report: a host that stops reporting entirely is not detected by this rule. The pending update count of this host is read from lists that are no longer fresh, so it may be too low. Check that apt-daily.timer is running and that apt-get update succeeds on the host. The collector fails closed at 3 days."
         labels:
           severity: "warning"
           tier: "P2"
@@ -92,8 +96,8 @@ groups:
         for: 10m
         isPaused: true
         annotations:
-          summary: "The update check of host {{ $labels.host }} is failing, or no result has arrived for 6 hours"
-          description: "The metric host_update_check_success is 0 or missing. A common cause is apt package lists or the apt update stamp that are missing or older than the collector maximum (3 days by default), so the host cannot be trusted to report no updates. Check apt-daily.timer and scripts/host-update-metric.sh on the host."
+          summary: "The update check of host {{ $labels.host }} is failing"
+          description: "The metric host_update_check_success is 0. Detected for hosts that still report: a host that stops reporting entirely is not detected by this rule, and no data from any host at all also alerts. A common cause is apt package lists or the apt update stamp that are missing or older than the collector maximum (3 days by default), so the host cannot be trusted to report no updates. Check apt-daily.timer and scripts/host-update-metric.sh on the host."
         labels:
           severity: "warning"
           tier: "P2"
