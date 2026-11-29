@@ -10,7 +10,7 @@ credentials). It never prints file content, hashes or other environment values.
 What it deploys (existing files are replaced only after a backup):
   1. Folder grafana/provisioning/alerting with the contact point, the UniFi
      rules, the (paused) pfSense rules, the heartbeat rule, the notification
-     failure rule and, when it is staged, the Twingate rules (OPTIONAL_FILES). The contact point URL gets the private webhook path of the
+     failure rule and, when they are staged, the Twingate, infrastructure and host update rules (OPTIONAL_FILES). The contact point URL gets the private webhook path of the
      authenticated n8n router.
   2. One datasource file with two extra InfluxDB datasources carrying the ids the
      rules expect (same databases, no change to the existing datasources). A live
@@ -110,7 +110,7 @@ FILES = ("contact-points.yml", "update-alert-rules-unifi.yml", "update-alert-rul
          "heartbeat-alert-rule.yml", "notification-failure-alert-rule.yml")
 # Deployed only when staged (a missing one is skipped, not an error). Adding a rule
 # file the live box needs is a one-line add here.
-OPTIONAL_FILES = ("update-alert-rules-twingate.yml", "infra-alerts.yml")
+OPTIONAL_FILES = ("update-alert-rules-twingate.yml", "infra-alerts.yml", "update-alert-rules-host.yml")
 KEEP_DATASOURCE_UIDS = ("influxdb-twingate",)
 # Examples stay inactive unless named with --include-example. Maps the staged
 # example name to the name it gets in the alerting folder.
