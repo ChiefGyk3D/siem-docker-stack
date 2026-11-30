@@ -398,8 +398,9 @@ def test_rule_schema():
         assert rule["labels"]["severity"] in {"warning", "critical"}, rule["title"]
         assert rule["labels"]["update_alert"] == "true", rule["title"]
         assert rule["for"], rule["title"]
-        if rule["uid"] in PENDING_UNIFI + PENDING_SYNOLOGY:
-            # no data legitimately means no pending update; a failing query must alert
+        if rule["uid"] in PENDING_UNIFI + PENDING_SYNOLOGY + ("update-host-textfile-absent",):
+            # no data legitimately means no pending update (or, for the host absence rule, nothing
+            # enrolled or stale: an empty result); a failing query must alert
             assert rule["noDataState"] == "OK", rule["title"]
             assert rule["execErrState"] == "Alerting", rule["title"]
         else:
@@ -519,7 +520,7 @@ def test_pending_update_rules_all_push_to_the_phone():
                                        "update-synology-data-stale", "update-synology-check-failing",
                                        "update-synology-pending-24h",
                                        # #233: the two host health rules are quiet (P2, phone false)
-                                       "update-host-lists-stale", "update-host-check-failing"} else "true"
+                                       "update-host-lists-stale", "update-host-check-failing", "update-host-textfile-absent"} else "true"
         assert r["labels"]["phone"] == want, r["uid"]
     uids = {r["uid"] for r in pending}
     assert {"update-unifi-pending-24h", "update-unifi-pending-7d"} <= uids
@@ -1444,7 +1445,7 @@ def test_every_update_rule_sets_the_phone_label_explicitly():
               "update-twingate-operator-behind", "update-twingate-unexpected-connector",
               "update-synology-data-stale", "update-synology-check-failing",
               "update-synology-pending-24h", "update-host-lists-stale",
-              "update-host-check-failing"}  # host health quiet (#233); synology health: quiet (#257); operator: digest only (#200); unexpected: warning, no phone (#222)
+              "update-host-check-failing", "update-host-textfile-absent"}  # host health quiet (#233); synology health: quiet (#257); operator: digest only (#200); unexpected: warning, no phone (#222)
         want = "false" if rule["uid"] in p2 else "true"
         assert rule["labels"].get("phone") == want, rule["uid"]
         seen += 1
@@ -1496,7 +1497,7 @@ def test_each_update_rule_alerts_on_query_error(uid):
     rule = {r["uid"]: r for _, _, r in _rules()}[uid]
     assert rule["execErrState"] == "Alerting"
     # NoData is a separate decision: only the UniFi and Synology pending rules treat it as OK (#257)
-    expect = "OK" if uid in PENDING_UNIFI + PENDING_SYNOLOGY else "Alerting"
+    expect = "OK" if uid in PENDING_UNIFI + PENDING_SYNOLOGY + ("update-host-textfile-absent",) else "Alerting"
     assert rule["noDataState"] == expect
 
 

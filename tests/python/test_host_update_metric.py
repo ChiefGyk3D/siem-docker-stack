@@ -1160,7 +1160,7 @@ def test_docs_exist_and_use_placeholders_only():
                    "not upgraded", "label itself", "host_update_pending", "host_reboot_required",
                    "host_unattended_last_run_age_seconds", "host_update_check_success",
                    "host_update_oldest_pending_age_seconds", "host_update_state_ok",
-                   "HOST_LABEL", "systemd", "cron", "twingate-influx-write.py", "Telegraf", "uid 0"):
+                   "HOST_LABEL", "systemd", "cron", "host-update-textfile.sh", "node_exporter", "uid 0"):
         assert needle in text, needle
     assert not re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", text.replace("127.0.0.1", ""))
 

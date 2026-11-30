@@ -20,6 +20,7 @@ TAXONOMY_DOC = REPO_ROOT / "docs" / "alert-taxonomy.md"
 
 STALE = "update-host-lists-stale"
 FAILING = "update-host-check-failing"
+ABSENT = "update-host-textfile-absent"
 
 
 def _rules():
@@ -34,14 +35,15 @@ def _data(rule, ref):
     return next(d for d in rule["data"] if d["refId"] == ref)
 
 
-def test_exactly_the_two_host_rules_and_all_paused():
+def test_exactly_the_three_host_rules_and_all_paused():
     rules = _rules()
-    assert set(rules) == {STALE, FAILING}
+    assert set(rules) == {STALE, FAILING, ABSENT}
     for uid, r in rules.items():
         assert r["isPaused"] is True, uid
         assert r["execErrState"] == "Alerting", uid
-        # missing data must never read as a healthy host
-        assert r["noDataState"] == "Alerting", uid
+        # missing data must never read as a healthy host, except the enrolled-list absence rule: its
+        # empty result means nothing is enrolled or nothing is stale (T4, Copilot review of PR 285)
+        assert r["noDataState"] == ("OK" if uid == ABSENT else "Alerting"), uid
         assert r["labels"]["source"] == "host" and r["labels"]["update_alert"] == "true", uid
         assert r["labels"]["alert_group"] == "updates", uid
         assert (r["labels"]["severity"], r["labels"]["tier"], r["labels"]["phone"]) == ("warning", "P2", "false"), uid
@@ -50,7 +52,7 @@ def test_exactly_the_two_host_rules_and_all_paused():
 def test_stale_rule_fires_above_two_days_the_warning_before_the_three_day_hard_failure():
     r = _rules()[STALE]
     q = _data(r, "A")
-    assert "host_update_lists_age_seconds" in q["model"]["query"]
+    assert "host_update_lists_age_seconds" in q["model"]["expr"]
     c = _data(r, "C")["model"]
     assert c["type"] == "threshold"
     (cond,) = c["conditions"]
@@ -60,19 +62,20 @@ def test_stale_rule_fires_above_two_days_the_warning_before_the_three_day_hard_f
 def test_failing_rule_fires_on_zero_or_missing_success():
     r = _rules()[FAILING]
     q = _data(r, "A")
-    assert "host_update_check_success" in q["model"]["query"]
+    assert "host_update_check_success" in q["model"]["expr"]
     (cond,) = _data(r, "C")["model"]["conditions"]
     assert cond["evaluator"] == {"type": "lt", "params": [1]}
     # the lists failure prints only check_success 0 (no age), so this rule must see it
     assert "lists" in r["annotations"]["description"].lower()
 
 
-def test_both_rules_use_the_telegraf_database_and_a_data_window_that_outlives_one_missed_run():
+def test_all_rules_use_the_prometheus_datasource_and_group_by_host_or_instance():
+    # issue #219 (owner decision 2026-11-30): the metrics arrive through node_exporter's textfile collector
     for uid, r in _rules().items():
         a = _data(r, "A")
-        assert a["datasourceUid"] == "influxdb-twingate", uid
-        assert a["relativeTimeRange"]["from"] >= 6 * 3600, uid
-        assert "GROUP BY \"host\"" in a["model"]["query"], uid
+        assert a["datasourceUid"] == "prometheus", uid
+        assert a["model"]["datasource"] == {"type": "prometheus", "uid": "prometheus"}, uid
+        assert ("by (host, tier)" in a["model"]["expr"]) or ("by (instance)" in a["model"]["expr"]), uid
 
 
 def test_alert_names_are_in_the_router_allow_list():
@@ -108,9 +111,9 @@ def test_docs_and_rule_state_the_per_host_limit_truthfully():
     # fires when NO host reports. Neither the rule text nor the docs may promise otherwise.
     rules = _rules()
     desc = rules[STALE]["annotations"]["description"].lower()
-    assert "still report" in desc
+    assert "still publish" in desc
     flat = " ".join(DOC.read_text(encoding="utf-8").split()).lower()
-    assert "stops reporting" in flat and "not detected" in flat
+    assert "stops publishing" in flat and "not detected" in flat
     for r in rules.values():
         assert "6 hours" not in r["annotations"]["summary"], r["title"]
     text = RULES.read_text(encoding="utf-8")
