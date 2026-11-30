@@ -111,17 +111,19 @@ warning before the 3-day hard failure), and "Host update check failing or stale"
 `host_update_check_success` of 0, which is what a list older than the maximum or a missing stamp
 look like (the failing run prints no age). The third rule, "Host update textfile stale or missing"
 (issue #277), fires per node_exporter instance when `host_update.prom` is older than 3 hours
-(`time() - node_textfile_mtime_seconds`) or, for an enrolled instance (see Enrollment below), when node_exporter is up and has no such file at all.
+(`time() - node_textfile_mtime_seconds`) or, for an enrolled instance (see Enrollment below), when node_exporter is up and has no such file at all, or is down (`up == 0`).
 All three are P2, phone off.
 
 **Limit.** The first two rules group by host, so they see only hosts that still publish: a host that
 stops publishing drops out of their query and is not detected by them. The absence rule closes that
-gap per instance. It does not flag a host whose node_exporter is down (the infrastructure host-down
-rules do), and a host that never had node_exporter scraped is invisible to every Prometheus rule. The absence
+gap per instance, with three branches: (1) `host_update.prom` older than 3 hours, for any instance that
+has published; (2) an enrolled instance that is up (`up == 1`) but has no `host_update.prom` series;
+(3) an enrolled instance that is down (`up == 0`). Branches 2 and 3 use the enrolled list. The existing
+infrastructure host-down rules skip some jobs (`node`, `Computers`), so this rule does not rely on
+them for an enrolled host. The one thing nothing covers: a target removed from the Prometheus config
+entirely (no `up` series at all). The absence
 rule has `noDataState: OK` (the other two keep `Alerting`): with nothing enrolled, or nothing stale, its
-expression is empty, and an alert for that normal state would contradict the enrollment text. A
-node_exporter that has vanished from Prometheus altogether is therefore covered by the existing
-node_exporter `up` (infrastructure) rules, not by this one. The other two rules keep `Alerting` on no
+expression is empty, and an alert for that normal state would contradict the enrollment text. The other two rules keep `Alerting` on no
 data on purpose: no host publishing at all is the failure they exist to catch (they are paused, so the
 unenrolled state does not page).
 
@@ -320,10 +322,18 @@ for a source install. Read it from the running node_exporter (`--collector.textf
 
 ### Install (idempotent; privileged steps run as root, edit the three values first)
 
+Order: user and directory, the units and one manual run, the node_exporter step (with its checks),
+and only then the timer. `TEXTDIR` must be a plain absolute path: no spaces and none of `& | \` or
+quote characters (the script refuses anything else, and the node_exporter step below pastes it into a
+config line).
+
 ```sh
 TEXTDIR=/var/lib/prometheus/node-exporter     # node_exporter's --collector.textfile.directory
 LABEL=web-1                                   # the host label
 TIER=critical                                 # critical | standard
+
+# 0. validate the directory value before anything uses it
+case "$TEXTDIR" in "" | *[!A-Za-z0-9._/-]* | [!/]*) echo "TEXTDIR: plain absolute path only"; false ;; esac
 
 # 1. dedicated user (no shell, no home)
 id -u siem-hostupdate >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin siem-hostupdate
@@ -333,6 +343,13 @@ id -u siem-hostupdate >/dev/null 2>&1 || useradd --system --no-create-home --she
 install -d -o root -g root -m 1755 "$TEXTDIR"
 setfacl -m u:siem-hostupdate:rwx "$TEXTDIR"
 
+# 3. units (the unit has the Debian directory, web-1 and critical; sed the three values) and one manual run
+sed -e "s#/var/lib/prometheus/node-exporter#$TEXTDIR#g" -e "s#web-1 critical#$LABEL $TIER#" \
+  /opt/siem/docs/systemd/host-update-textfile.service > /etc/systemd/system/host-update-textfile.service
+install -m 0644 /opt/siem/docs/systemd/host-update-textfile.timer /etc/systemd/system/host-update-textfile.timer
+systemctl daemon-reload
+systemctl start host-update-textfile.service
+systemctl status host-update-textfile.service --no-pager
 ```
 
 **node_exporter step (before the timer).** The textfile collector is NOT on by default:
@@ -340,23 +357,48 @@ node_exporter reports `node_textfile_scrape_error` even when no directory is set
 proves nothing. Measured 2026-11-30: the SIEM host runs a hand-installed node_exporter service with no
 `--collector.textfile.directory` flag and neither directory exists; only the Pi (Debian package layout,
 `/var/lib/prometheus/node-exporter`) and the Monero box (`/var/lib/node_exporter/textfile_collector`)
-publish textfile metrics. So every host needs this step, with the same `$TEXTDIR` as above. Pick the
-layout that matches the host.
+publish textfile metrics. So every host needs this step, with the same `$TEXTDIR` as above. Pick ONE
+layout. Both end in the same two requirements: the unit is `active` and the metrics show the file.
+If either fails, stop and roll back (see "Rollback of the node_exporter step").
 
-Debian package (the flag goes in `ARGS`; keep any flags already there):
+Debian package. Back the file up first, then edit it by hand with `sudoedit`; do not script the edit.
 
 ```sh
-grep -q -- '--collector.textfile.directory' /etc/default/prometheus-node-exporter ||
-  sed -i "s|^ARGS=\"|ARGS=\"--collector.textfile.directory=$TEXTDIR |" /etc/default/prometheus-node-exporter
-grep '^ARGS' /etc/default/prometheus-node-exporter     # check the line, then:
-systemctl restart prometheus-node-exporter
+cp -p /etc/default/prometheus-node-exporter /etc/default/prometheus-node-exporter.bak-$(date +%Y%m%d)
+sudoedit /etc/default/prometheus-node-exporter
 ```
 
-Hand-installed binary (a systemd drop-in). Do not retype the command line: copy the current
-`ExecStart` from `systemctl cat node_exporter` (use the unit's real name), then run
-`systemctl edit node_exporter` (it writes `/etc/systemd/system/node_exporter.service.d/override.conf`)
-and put in the drop-in an empty `ExecStart=` line first, which clears the original, then the full
-original command plus the flag:
+In the editor there must end up exactly ONE active `ARGS=` line, with the flag inside the quotes next
+to any flags already there, for example (single or double quotes both work):
+
+```
+ARGS="--collector.textfile.directory=/var/lib/prometheus/node-exporter"
+```
+
+Then validate, restart, and require the unit to be active:
+
+```sh
+grep -c '^ARGS=' /etc/default/prometheus-node-exporter
+grep '^ARGS=' /etc/default/prometheus-node-exporter
+systemctl restart prometheus-node-exporter
+systemctl is-active prometheus-node-exporter
+```
+
+The first `grep` must print `1`, the second must show the flag with your directory, and `is-active`
+must print `active`.
+
+Hand-installed binary. Read the unit with `systemctl cat node_exporter` (use the unit's real name) and
+copy its `ExecStart` line WITHOUT any leading `-`, `@`, `+` or `!` prefix; expand any `$VAR` that comes
+from an `EnvironmentFile=` yourself, because the drop-in will not. `systemctl edit` writes the drop-in
+`/etc/systemd/system/node_exporter.service.d/textfile.conf` (a file only this guide owns):
+
+```sh
+systemctl cat node_exporter
+systemctl edit --drop-in=textfile node_exporter
+```
+
+In the editor put an empty `ExecStart=` line first (it clears the original), then the full original
+command plus the flag:
 
 ```ini
 [Service]
@@ -364,32 +406,38 @@ ExecStart=
 ExecStart=/usr/local/bin/node_exporter <the flags copied from systemctl cat> --collector.textfile.directory=/var/lib/node_exporter/textfile_collector
 ```
 
-then `systemctl restart node_exporter`. The compose service `node-exporter` in `docker/docker-compose.yml`
-(profile `node-exporter`; this repo ships it) already carries the flag, pointing at
-`/host/var/lib/node_exporter/textfile_collector` through its read-only root mount, so its host needs
-that directory and no extra mount. A node_exporter in any other container needs the flag and a bind
-mount of `$TEXTDIR`.
-
-Check that node_exporter now reads the directory (after the first run of the unit below):
-`curl -s http://127.0.0.1:9100/metrics | grep node_textfile_mtime_seconds` must show
-`host_update.prom`.
+Then restart and require the unit to be active at once (a bad `ExecStart` leaves node_exporter, and so
+Prometheus, blind):
 
 ```sh
-# 4. units (the unit has the Debian directory, web-1 and critical; sed the three values)
-sed -e "s#/var/lib/prometheus/node-exporter#$TEXTDIR#g" -e "s#web-1 critical#$LABEL $TIER#" \
-  /opt/siem/docs/systemd/host-update-textfile.service > /etc/systemd/system/host-update-textfile.service
-install -m 0644 /opt/siem/docs/systemd/host-update-textfile.timer /etc/systemd/system/host-update-textfile.timer
-systemctl daemon-reload
-systemctl start host-update-textfile.service          # one manual run first
-systemctl status host-update-textfile.service --no-pager
+systemctl restart node_exporter
+systemctl is-active node_exporter
+```
+
+The compose service `node-exporter` in `docker/docker-compose.yml` (profile `node-exporter`; this repo
+ships it) already carries the flag, pointing at `/host/var/lib/node_exporter/textfile_collector` through
+its read-only root mount, so its host needs that directory and no extra mount. A node_exporter in any
+other container needs the flag and a bind mount of `$TEXTDIR`.
+
+Check, for either layout, that node_exporter now reads the directory (the manual run above wrote the
+file); the output must show `host_update.prom`:
+
+```sh
+curl -s http://127.0.0.1:9100/metrics | grep node_textfile_mtime_seconds
+```
+
+Only when both the `is-active` check and this one passed, start the timer:
+
+```sh
 systemctl enable --now host-update-textfile.timer
 ```
 
-**Enrollment (before unpausing the rules).** The missing-file branch of the absence rule only watches
-instances listed in its regex. In `update-alert-rules-host.yml` the expression of
+**Enrollment (before unpausing the rules).** The enrolled-instance branches of the absence rule only
+watch instances listed in its regex. In `update-alert-rules-host.yml` the expression of
 `update-host-textfile-absent` ships with the placeholder `NOT_ENROLLED_EDIT_ME`, which matches no
 instance, so nothing fires for hosts that have no timer yet. When you install a host, add its instance
-as Prometheus labels it to that regex in the same change. Write each dot of a name or IP as `\\.`
+as Prometheus labels it to that regex (in BOTH `up` selectors of the expression, the same text twice) in the same
+change. Write each dot of a name or IP as `\\.`
 (a backslash pair and a dot) in the YAML file, which is single-quoted: YAML keeps both backslashes,
 the PromQL string turns the pair into one backslash, and the regex then has `\.`, a literal dot. A bare
 dot is a wildcard (`host.example` would also match `hostXexample`) and the repository test refuses it. The
@@ -403,15 +451,14 @@ up{instance=~"(web-1:9100|192\\.0\\.2\\.10:9100)"}
 The test accepts the rule either unenrolled (`NOT_ENROLLED_EDIT_ME`) or with such a list, and refuses
 wildcards, anchors, empty alternatives and entries without a port. Then redeploy the rule file. Unpause only after every installed host is in the list.
 
-Check: `curl -s http://localhost:9100/metrics | grep -E '^host_update_check_success|^node_textfile_mtime_seconds'`
-shows the series, and `node_textfile_scrape_error` is 0. `install -d -m 1755` on an existing directory
+Also check `node_textfile_scrape_error` is 0. `install -d -m 1755` on an existing directory
 changes its mode: on a shared directory check first that no other writer relies on deleting other users'
 files (root is not affected by the sticky bit). If another non-root user owns the directory, the script
 refuses it (foreign owner): move that writer to root or give it its own directory.
 `systemd-analyze security host-update-textfile.service` is worth a look; the unit has no network
 (`PrivateNetwork=yes`), and was written from the man pages, not run on a real systemd yet.
 
-Rollback (removes everything the install made):
+Rollback (removes everything the install made except the node_exporter flag, which has its own rollback):
 
 ```sh
 systemctl disable --now host-update-textfile.timer
@@ -423,14 +470,40 @@ userdel siem-hostupdate
 rm -rf /var/lib/host-update-metric        # the first-seen state (systemd StateDirectory)
 ```
 
-Rollback of the node_exporter step: for the hand-installed binary remove the drop-in
-(`rm -f /etc/systemd/system/node_exporter.service.d/override.conf`, then `systemctl daemon-reload`); for the
-Debian package remove the flag from `ARGS` in `/etc/default/prometheus-node-exporter`; then restart
-node_exporter. Leave the flag in place if another textfile writer on the host (the Pi's `apt.prom`, the
-Monero box's `monerod.prom`) still needs it.
+**Rollback of the node_exporter step.** Hand-installed binary: remove ONLY the drop-in file this guide
+created, by its exact name, then reload and restart and check:
+
+```sh
+rm -f /etc/systemd/system/node_exporter.service.d/textfile.conf
+systemctl daemon-reload
+systemctl restart node_exporter
+systemctl is-active node_exporter
+```
+
+Debian package: restore the dated backup made above (use its real name), then restart and check:
+
+```sh
+cp -p /etc/default/prometheus-node-exporter.bak-YYYYMMDD /etc/default/prometheus-node-exporter
+systemctl restart prometheus-node-exporter
+systemctl is-active prometheus-node-exporter
+```
+
+Both must print `active`, and the Prometheus `up` series for the instance must be 1 again. Leave the flag in place if another textfile
+writer on the host (the Pi's `apt.prom`, the Monero box's `monerod.prom`) still needs it.
 
 The sections "Install" above (the older pipe-to-a-delivery-command example) and this one are
 alternatives: use this one for the SIEM; the older example stays for ad hoc runs.
+
+#### The collector account is a trusted producer
+
+`siem-hostupdate` can write any file in the textfile directory, and node_exporter exports every
+`*.prom` file there. So this account is a TRUSTED PRODUCER for the whole directory: it can forge
+non-native metrics and can cause a gather error by colliding with a native node_exporter family. This is
+accepted because the account has one purpose and no shell, the directory is sticky `1755` with an ACL
+for that one user (it cannot touch other users' files), the rules query only `host_update_` series (a
+forged series elsewhere moves no alert), and node_exporter protects its own native families. The
+mitigation to prefer later is a privileged publisher: a root-run step that validates and installs the
+file, so the unprivileged account never writes into the watched directory.
 
 ## What was verified, and what was not
 

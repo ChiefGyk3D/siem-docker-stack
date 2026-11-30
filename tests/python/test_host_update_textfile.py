@@ -225,7 +225,6 @@ def chk_check_success_canonical(tmp, mut=()):
     sec = "host_update_check_success,host=web-1,tier=critical,security=false value=1i\n"
     for name, data, rc, dropped in (("kind-only", base + kind, 1, None), ("sec-only", base + sec, 1, None),
                                     ("extra-and-canonical", base + kind + sec + canon, 0, 2),
-                                    ("duplicate", base + canon + canon, 0, 1),
                                     ("canonical", base + canon, 0, 0)):
         e = Env(tmp / name)
         e.dir.parent.mkdir(exist_ok=True)
@@ -236,6 +235,27 @@ def chk_check_success_canonical(tmp, mut=()):
         else:
             must(metric_lines(e) == GOOD_PROM, f"{name}: {metric_lines(e)}")
             must(f"host_update_textfile_dropped_lines {dropped}" in e.lines(), f"{name}: dropped count")
+
+
+def chk_success_order(tmp, mut=()):
+    # R5-2: a second canonical success series, or a canonical value other than exactly 1i, FAILS the run
+    # whatever the order (an earlier success must not hide a later failure)
+    base = GOOD.rsplit("\n", 1)[0] + "\n"
+    one = "host_update_check_success,host=web-1,tier=critical value=1i\n"
+    zero = "host_update_check_success,host=web-1,tier=critical value=0i\n"
+    for name, tail in (("success-then-failure", one + zero), ("failure-then-success", zero + one),
+                       ("two-successes", one + one), ("value-2", "host_update_check_success,host=web-1,tier=critical value=2i\n")):
+        e = Env(tmp / name)
+        r = e.run(e.build(e.metric(base + tail), mut))
+        must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, f"{name}: the run did not fail closed")
+
+
+def chk_trailing_lf_padding(tmp, mut=()):
+    # R5-1: command substitution strips trailing newlines; the cap must be measured on the raw capture
+    e = Env(tmp)
+    head = GOOD.encode()
+    r = e.run(e.build(e.metric(head + b"\n" * (4194305 - len(head))), mut))
+    must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, "trailing-LF padding evaded the byte cap")
 
 
 def chk_oversize(tmp, mut=()):
@@ -534,7 +554,10 @@ MUTANTS = {
     "never-echoed": (chk_never_echoed, ("dropped=$((dropped + 1))", 'dropped=$((dropped + 1)); echo "dropped: $line" >&2')),
     "nul-deleted": (chk_nul_bytes, ("| tr '\\0' '\\001'", "| tr -d '\\0'")),
     "success-canonical": (chk_check_success_canonical, ("then return 1; fi # MUTATE:canonical-success", "then :; fi")),
-    "size-cap": (chk_oversize, ('[ "${#out}" -gt "$max_bytes" ]', "false")),
+    "size-cap": (chk_oversize, ('if [ "$cap_size" -gt "$max_bytes" ]; then oversize=1; else out=$(<"$cap"); fi', 'out=$(<"$cap")')),
+    "size-measured-after-load": (chk_trailing_lf_padding, ("# MUTATE:cap-size", "; out=$(<\"$cap\"); cap_size=${#out}")),
+    "success-duplicate": (chk_success_order, ('[ -n "${seen[$key]+x}" ] || ', "")),
+    "success-all": (chk_success_order, ("if [ \"$conv_name\" = host_update_check_success ] && { [ -n \"${seen[$key]+x}\" ] || [ \"$conv_val\" != 1 ]; }; then", "if false; then")),
     "line-cap": (chk_too_many_lines, ('[ "$overflow" -ne 0 ]', "false")),
     "failure-line": (chk_failure_line, ("# MUTATE:failure-line", ";kept=()")),
     "rc-checked": (chk_failure_line, ('[ "$rc" -ne 0 ] ||', "false ||")),
@@ -569,7 +592,7 @@ MUTANTS = {
     "abs-path": (chk_bad_args, ("[[ $dir =~ $dir_re ]] || die", "true || die")),
 }
 
-CHECKS = [chk_convert, chk_dropping, chk_never_echoed, chk_injection, chk_oversize, chk_nul_bytes, chk_check_success_canonical, chk_endless_output,
+CHECKS = [chk_convert, chk_dropping, chk_never_echoed, chk_injection, chk_oversize, chk_trailing_lf_padding, chk_success_order, chk_nul_bytes, chk_check_success_canonical, chk_endless_output,
           chk_too_many_lines, chk_failure_line, chk_rc0_without_success, chk_missing_metric_script,
           chk_timeout, chk_replaces_old_file, chk_atomic, chk_atomic_no_prior_file, chk_symlink_dir,
           chk_symlink_file, chk_fifo_target, chk_foreign_dir, chk_foreign_file, chk_world_writable_dir, chk_dir_modes, chk_term_during_collector,
@@ -676,12 +699,12 @@ ENTRY_RE = r"[A-Za-z0-9](?:[A-Za-z0-9-]|\\\\\.)*:[0-9]{2,5}"
 
 
 def selector_regex(expr):
-    m = re.search(r'unless on \(instance\)', expr)
-    assert m, "no missing-file branch"
-    sel = re.search(r'up\{instance=~"([^"]*)"\}', expr[:m.start()])
-    assert sel, "the up selector has no enrolled-instance regex"
+    assert re.search(r'unless on \(instance\)', expr), "no missing-file branch"
+    sels = re.findall(r'up\{instance=~"([^"]*)"\}', expr)
+    assert len(sels) == 2 and len(set(sels)) == 1, "the missing-file and the down branch need one enrolled selector"
+    assert re.search(r'up\{instance=~"[^"]*"\}\) == 0\) \+ 1', expr), "no down branch (up == 0) for enrolled instances"
     assert "node_textfile_mtime_seconds" in expr and "10800" in expr  # the stale branch is kept
-    return sel.group(1)
+    return sels[0]
 
 
 def promql_regex(rx):
@@ -769,6 +792,21 @@ def test_rule_test_accepts_enrollment_and_rejects_everything_else():
             check_rule_enrollment(ex.replace(f'up{{instance=~"{base}"}}', f'up{{instance=~"{rx}"}}'))
     with pytest.raises(AssertionError):
         check_rule_enrollment(ex.replace(f'up{{instance=~"{base}"}}', "up"))
+
+
+def test_absence_rule_has_a_down_branch_and_an_honest_comment():
+    expr = _absent_expr()
+    selector_regex(expr)  # two enrolled selectors, the == 0 branch
+    base = selector_regex(expr)
+    no_down = expr.replace(f' or ((max by (instance) (up{{instance=~"{base}"}}) == 0) + 1)', "")
+    assert no_down != expr
+    with pytest.raises(AssertionError):
+        check_rule_enrollment(no_down)
+    text = " ".join(RULES.read_text(encoding="utf-8").split())
+    assert "removed from the Prometheus config" in text, "the comment must name the one uncovered case"
+    assert "covered by the existing node_exporter" not in text and "covered by the infrastructure host-down rules" not in text
+    doc = " ".join(DOC.read_text(encoding="utf-8").split())
+    assert "removed from the Prometheus config" in doc and "up == 0" in doc
 
 
 def test_enrolled_validator_accepts_and_rejects():
@@ -863,27 +901,106 @@ def _install_section():
     return text[a:b]
 
 
-def check_install_has_node_exporter_step(sec):
-    # the textfile collector is NOT enabled by default: each host needs the flag before the timer
-    assert "--collector.textfile.directory" in sec
-    assert "/etc/default/prometheus-node-exporter" in sec and "ARGS" in sec        # Debian package layout
-    assert "systemctl cat" in sec and "ExecStart=\n" in sec                         # hand-installed binary: drop-in
-    assert "systemctl edit" in sec or "/etc/systemd/system/node_exporter.service.d" in sec
-    assert "restart" in sec and "node_textfile_mtime_seconds" in sec               # restart and the check
-    assert "Rollback" in sec and "drop-in" in sec.split("Rollback", 1)[1]
-    assert sec.index("--collector.textfile.directory") < sec.index("systemctl enable --now host-update-textfile.timer")
+def command_lines(text):
+    """The command lines of the fenced blocks of `text`, in order; comments and blank lines dropped,
+    so a word that survives only in a comment or in prose does not count."""
+    out = []
+    for m in re.finditer(r"```(\w*)\n(.*?)```", text, re.S):
+        if m.group(1) not in ("sh", "ini"):
+            continue
+        out += [ln.strip() for ln in m.group(2).splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    return out
+
+
+def _at(lines, prefix, start=0):
+    for i in range(start, len(lines)):
+        if lines[i].startswith(prefix):
+            return i
+    raise AssertionError(f"missing step: {prefix}")
+
+
+def check_install_steps(sec):
+    """The install is a sequence of reviewed commands: validate TEXTDIR first; per layout back up
+    before editing, validate, restart, require is-active AND the metrics check, all before the timer."""
+    install, rollback = sec.split("Rollback (removes everything", 1)
+    rb_main, rb_ne = rollback.split("**Rollback of the node_exporter step.**", 1)
+    L = command_lines(install)
+    assert _at(L, 'case "$TEXTDIR"') < _at(L, "install -d")
+    timer = _at(L, "systemctl enable --now host-update-textfile.timer")
+    run = _at(L, "systemctl start host-update-textfile.service")
+    curl = _at(L, "curl -s http://127.0.0.1:9100/metrics | grep node_textfile_mtime_seconds")
+    assert run < curl < timer
+    # Debian package: backup, hand edit (no sed), exactly one ARGS line, restart, active, check, timer
+    bak = _at(L, "cp -p /etc/default/prometheus-node-exporter /etc/default/prometheus-node-exporter.bak-")
+    edit = _at(L, "sudoedit /etc/default/prometheus-node-exporter")
+    chk = _at(L, "grep -c '^ARGS=' /etc/default/prometheus-node-exporter")
+    rst = _at(L, "systemctl restart prometheus-node-exporter")
+    act = _at(L, "systemctl is-active prometheus-node-exporter")
+    assert run < bak < edit < chk < rst < act < curl
+    assert not any(ln.startswith("sed -i") for ln in L), "an in-place sed edit of the config"
+    # hand-installed binary: systemctl edit with a named drop-in, empty ExecStart then the full one
+    ed = _at(L, "systemctl edit --drop-in=textfile node_exporter")
+    hrst = _at(L, "systemctl restart node_exporter")
+    hact = _at(L, "systemctl is-active node_exporter")
+    assert run < ed < hrst < hact < curl
+    e0 = _at(L, "ExecStart=")
+    assert L[e0] == "ExecStart=" and L[e0 + 1].startswith("ExecStart=/") and "--collector.textfile.directory=" in L[e0 + 1]
+    # rollbacks: the exact drop-in file only, the dated backup, and a check after each restart
+    R = command_lines(rb_ne)
+    assert "rm -f /etc/systemd/system/node_exporter.service.d/textfile.conf" in R
+    assert not any(re.match(r"rm\s+-\w*r", ln) or "override.conf" in ln for ln in R), "removes more than the drop-in"
+    assert _at(R, "systemctl restart node_exporter") < _at(R, "systemctl is-active node_exporter")
+    assert _at(R, "cp -p /etc/default/prometheus-node-exporter.bak-") < _at(R, "systemctl restart prometheus-node-exporter") \
+        < _at(R, "systemctl is-active prometheus-node-exporter")
+    assert "systemctl disable --now host-update-textfile.timer" in command_lines(rb_main)
 
 
 def test_install_section_has_the_node_exporter_flag_step():
-    check_install_has_node_exporter_step(_install_section())
+    check_install_steps(_install_section())
 
 
-def test_node_exporter_step_check_bites():
+def _delete(sec, line):
+    assert sec.count(line) >= 1, line
+    return sec.replace(line + "\n", "", 1)
+
+
+def _swap(sec, a, b):
+    assert sec.count(a + "\n") >= 1 and sec.count(b + "\n") >= 1, (a, b)
+    return sec.replace(a + "\n", "@@A@@\n", 1).replace(b + "\n", a + "\n", 1).replace("@@A@@\n", b + "\n", 1)
+
+
+def test_install_step_check_bites():
     sec = _install_section()
-    for bad in (sec.replace("--collector.textfile.directory", "--x"), sec.replace("systemctl cat", "systemctl status"),
-                sec.replace("node_textfile_mtime_seconds", "up"), sec.replace("/etc/default/prometheus-node-exporter", "/etc/x")):
+    bak = "cp -p /etc/default/prometheus-node-exporter /etc/default/prometheus-node-exporter.bak-$(date +%Y%m%d)"
+    mutants = {
+        "no backup": _delete(sec, bak),
+        "backup after edit": _swap(sec, bak, "sudoedit /etc/default/prometheus-node-exporter"),
+        "no ARGS validation": _delete(sec, "grep -c '^ARGS=' /etc/default/prometheus-node-exporter"),
+        "no is-active (package)": _delete(sec, "systemctl is-active prometheus-node-exporter"),
+        "no is-active (binary)": _delete(sec, "systemctl is-active node_exporter"),
+        "no metrics check": _delete(sec, "curl -s http://127.0.0.1:9100/metrics | grep node_textfile_mtime_seconds"),
+        "timer before is-active": _swap(sec, "systemctl is-active prometheus-node-exporter", "systemctl enable --now host-update-textfile.timer"),
+        "timer before the metrics check": _swap(sec, "curl -s http://127.0.0.1:9100/metrics | grep node_textfile_mtime_seconds", "systemctl enable --now host-update-textfile.timer"),
+        "no named drop-in": sec.replace("systemctl edit --drop-in=textfile node_exporter", "systemctl edit node_exporter"),
+        "no TEXTDIR validation": sec.replace('case "$TEXTDIR" in', 'echo "$TEXTDIR" in', 1),
+        "rollback removes the directory": sec.replace("rm -f /etc/systemd/system/node_exporter.service.d/textfile.conf", "rm -rf /etc/systemd/system/node_exporter.service.d"),
+        "sed edit": sec.replace("sudoedit /etc/default/prometheus-node-exporter", "sed -i s/a/b/ /etc/default/prometheus-node-exporter", 1),
+        "comment only": sec.replace("systemctl is-active node_exporter\n", "# systemctl is-active node_exporter\n", 1),
+    }
+    for name, bad in mutants.items():
+        assert bad != sec, name
         with pytest.raises(AssertionError):
-            check_install_has_node_exporter_step(bad)
+            check_install_steps(bad)
+
+
+def test_doc_and_script_state_the_trusted_producer_boundary():
+    flat = " ".join(DOC.read_text(encoding="utf-8").split()).lower()
+    head = " ".join(SCRIPT.read_text(encoding="utf-8").split("set -u", 1)[0].split()).lower()
+    for text in (flat, head):
+        assert "trusted producer" in text
+        assert "forge" in text and "native" in text and "gather error" in text
+        assert "privileged publisher" in text
+    assert "sticky" in flat and "host_update_" in flat and "one purpose" in flat
 
 
 def test_shipped_compose_node_exporter_reads_the_host_textfile_dir():

@@ -38,6 +38,14 @@
 # and renamed onto host_update.prom, so node_exporter never reads a partial file. A kill leaves at
 # most a *.tmp file, which node_exporter ignores and the next run removes.
 #
+# TRUSTED PRODUCER: the collector account can write ANY file in the textfile directory, and
+# node_exporter exports every *.prom there. So it is a trusted producer for the whole directory: it
+# can forge non-native metrics and can cause a gather error by colliding with a native node_exporter
+# family. Accepted because it is a one purpose, no-shell account, the directory is sticky 1755 with an
+# ACL for that one user, the rules query only host_update_ series and node_exporter protects its native
+# families. The mitigation to prefer later is a privileged publisher (a root-run validate-and-install
+# step), so the unprivileged account never writes into the watched directory.
+#
 # Refuses: uid 0; a TEXTFILE_DIR that is not absolute, has a ".." part, is a symlink, is owned by
 # someone other than root or the running user, or is group- or world-writable without the sticky bit; an
 # existing host_update.prom that is a symlink, not a regular file, or owned by someone else.
@@ -179,7 +187,13 @@ if [ "$got_sig" -ne 0 ]; then
     wait "$child" 2>/dev/null
     rc=143
 fi
-out=$(<"$cap")
+# The byte cap is measured on the raw capture file BEFORE it is loaded: command substitution strips
+# trailing newlines, so measuring the loaded text would let LF padding past the cap.
+cap_size=$("$stat_bin" -c '%s' -- "$cap" 2>/dev/null) || die "cannot stat the capture" # MUTATE:cap-size
+is_uint "$cap_size" || die "unexpected capture size"
+oversize=0
+out=""
+if [ "$cap_size" -gt "$max_bytes" ]; then oversize=1; else out=$(<"$cap"); fi
 rm -f -- "$cap"
 cap=""
 
@@ -188,6 +202,7 @@ declare -A seen=()
 kept=()
 dropped=0
 ok1=0
+bad_success=0
 overflow=0
 name_re='^(host_update|host_reboot|host_unattended)_[a-z_]{1,64}$'
 field_re='^value=([0-9]{1,15})i$'
@@ -246,6 +261,9 @@ convert_line() {
     if [ -n "$kind" ]; then labels="$labels,kind=\"$kind\""; fi
     if [ -n "$sec" ]; then labels="$labels,security=\"$sec\""; fi
     key="$conv_name{$labels}"
+    # A second success series, or a canonical value other than exactly 1, fails the whole run (not an
+    # ordinary dropped line): an earlier success must never hide a later failure, in any order.
+    if [ "$conv_name" = host_update_check_success ] && { [ -n "${seen[$key]+x}" ] || [ "$conv_val" != 1 ]; }; then bad_success=1; return 1; fi
     [ -z "${seen[$key]+x}" ] || return 1
     seen[$key]=1
     conv="$key $conv_val"
@@ -268,7 +286,7 @@ while IFS= read -r line; do
 done <<<"$out"
 
 failed=0
-if [ "$rc" -ne 0 ] || [ "${#out}" -gt "$max_bytes" ] || [ "$overflow" -ne 0 ] || [ "$ok1" -ne 1 ]; then
+if [ "$rc" -ne 0 ] || [ "$oversize" -ne 0 ] || [ "$overflow" -ne 0 ] || [ "$bad_success" -ne 0 ] || [ "$ok1" -ne 1 ]; then
     failed=1
     kept=("host_update_check_success{host=\"$label\",tier=\"$tier\"} 0") # MUTATE:failure-line
     echo "host-update-textfile: the metric script failed or its output was not usable; publishing the failure line" >&2

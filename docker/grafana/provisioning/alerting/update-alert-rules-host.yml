@@ -22,8 +22,8 @@
 # PER-HOST ABSENCE (issue #277): the first two rules only see hosts that still publish. The third
 # rule, "Host update textfile stale or missing", fires per instance when the file host_update.prom is
 # older than 3 hours (time() - node_textfile_mtime_seconds, so a dead timer, a refused target or a
-# stopped collector shows), OR when node_exporter of an ENROLLED instance is up but has no
-# host_update.prom series at all (never installed, file deleted).
+# stopped collector shows), OR when an ENROLLED instance is up but has no host_update.prom series at
+# all (never installed, file deleted), OR when an ENROLLED instance is down (up == 0).
 #
 # ENROLLMENT (required before unpausing): the missing-file branch only looks at the instances named
 # in the regex NOT_ENROLLED_EDIT_ME inside the expression of the rule update-host-textfile-absent. It
@@ -32,8 +32,10 @@
 # web-1:9100) to the regex, e.g. (web-1:9100|db-1:9100), with every dot written as two backslashes and a dot (192\\.0\\.2\\.10:9100), in the same change that installs the timer.
 # Without a list, every healthy :9100 target that never got the timer would fire forever. The
 # stale-mtime branch needs no list: it only sees hosts that have published at least once. Anchoring is
-# automatic (PromQL regexes are fully anchored). A host whose node_exporter is down is NOT flagged
-# here (the infrastructure host-down rules own that, and `up == 0` would otherwise double-page).
+# automatic (PromQL regexes are fully anchored). The enrolled list feeds both enrolled branches (two
+# up{instance=~"..."} selectors, edit both). The infrastructure host-down rules skip some jobs (node,
+# Computers), so this rule does not rely on them for an enrolled host. NOT covered by anything: a
+# target removed from the Prometheus config entirely (no up series at all).
 # All rules are quiet (P2 warning, phone false), as the other pending-update health rules; repeat
 # intervals come from the notification policy.
 apiVersion: 1
@@ -116,8 +118,13 @@ groups:
           update_alert: "true"
           phone: "false"
 
-      # Per instance: file older than 3 hours, or an enrolled node_exporter up with no host_update.prom series.
-      # Both branches give 1 for a problem (bool), so one threshold (> 0) covers them.
+      # Per instance, three branches, each one emitting only problem instances (a positive value), so one
+      # threshold (> 0) covers them:
+      #   1. host_update.prom older than 3 hours (any instance that has published, no list needed);
+      #   2. an ENROLLED instance with up == 1 and no host_update.prom series (never installed, deleted);
+      #   3. an ENROLLED instance with up == 0 (exporter down or scrape failing).
+      # The one case nothing covers: a target removed from the Prometheus config entirely (no up series at
+      # all), for an enrolled or any instance.
       - uid: update-host-textfile-absent
         title: "Host update textfile stale or missing"
         condition: C
@@ -128,7 +135,7 @@ groups:
             model:
               refId: A
               datasource: {type: prometheus, uid: prometheus}
-              expr: '(max by (instance) (time() - node_textfile_mtime_seconds{file=~"(.*/)?host_update\\.prom"}) > bool 10800) or (max by (instance) (up{instance=~"NOT_ENROLLED_EDIT_ME"}) == bool 1 unless on (instance) node_textfile_mtime_seconds{file=~"(.*/)?host_update\\.prom"})'
+              expr: '(max by (instance) (time() - node_textfile_mtime_seconds{file=~"(.*/)?host_update\\.prom"}) > 10800) or ((max by (instance) (up{instance=~"NOT_ENROLLED_EDIT_ME"}) == 1) unless on (instance) node_textfile_mtime_seconds{file=~"(.*/)?host_update\\.prom"}) or ((max by (instance) (up{instance=~"NOT_ENROLLED_EDIT_ME"}) == 0) + 1)'
               instant: true
               range: false
           - refId: B
@@ -142,16 +149,17 @@ groups:
         # noDataState OK, unlike the two rules above: with the shipped placeholder (nothing enrolled), or
         # when nothing is stale, the expression returns an EMPTY result, and Alerting would make Grafana
         # raise a no-data alert for that normal state. Once hosts are enrolled, a missing host_update.prom
-        # is a real series (the second branch gives 1), so the missing-file case still fires. A node_exporter
-        # that has vanished from Prometheus altogether is NOT covered here: the infrastructure up rules
-        # cover it. A failing query still alerts (execErrState).
+        # is a real series (branch 2), and an enrolled exporter that goes down is branch 3 (up == 0), so
+        # neither relies on the infrastructure host-down rules (they skip the jobs node and Computers). A target
+        # removed from the Prometheus config entirely is not covered by this rule. A failing query still
+        # alerts (execErrState).
         noDataState: OK
         execErrState: Alerting
         for: 15m
         isPaused: true
         annotations:
           summary: "Host {{ $labels.instance }} has published no fresh host update metrics for over 3 hours"
-          description: "The textfile host_update.prom of this node_exporter is older than 3 hours, or this enrolled node_exporter is up and has no such file. Check host-update-textfile.timer and its last run (journalctl -u host-update-textfile) on the host, and that the textfile directory in the unit matches node_exporter's --collector.textfile.directory. A host whose node_exporter is down is covered by the infrastructure host-down rules."
+          description: "The textfile host_update.prom of this node_exporter is older than 3 hours, or this enrolled node_exporter is up and has no such file, or it is down (up is 0). Check that node_exporter is running and scraped, then host-update-textfile.timer and its last run (journalctl -u host-update-textfile) on the host, and that the textfile directory in the unit matches node_exporter's --collector.textfile.directory."
         labels:
           severity: "warning"
           tier: "P2"
