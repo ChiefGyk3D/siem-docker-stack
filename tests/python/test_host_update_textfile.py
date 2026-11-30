@@ -258,6 +258,34 @@ def chk_trailing_lf_padding(tmp, mut=()):
     must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, "trailing-LF padding evaded the byte cap")
 
 
+CAP_ANCHOR = "# Read the capture from the already-open descriptor, never by pathname."
+
+
+def chk_cap_swapped_after_reap(tmp, mut=()):
+    # R6-1: the same account replaces the capture PATH with a huge file after the collector is reaped;
+    # the descriptor opened before the run still reads the original, so the real output is used
+    e = Env(tmp)
+    hook = (CAP_ANCHOR, 'rm -f -- "$cap"; head -c 5242880 /dev/zero | tr "\\0" x >"$cap"\n' + CAP_ANCHOR)
+    r = e.run(e.build(e.metric(GOOD), [hook, *mut]))
+    must(r.returncode == 0 and metric_lines(e) == GOOD_PROM, f"the swapped capture was read: rc {r.returncode}")
+
+
+def chk_cap_grown_after_reap(tmp, mut=()):
+    # the capture grows in place after the reap: the bounded read of the open descriptor fails closed
+    e = Env(tmp)
+    hook = (CAP_ANCHOR, 'printf "\\n" >>"$cap"; head -c 5242880 /dev/zero | tr "\\0" x >>"$cap"\n' + CAP_ANCHOR)
+    r = e.run(e.build(e.metric(GOOD), [hook, *mut]))
+    must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, "a capture grown past the cap was accepted")
+
+
+def chk_cap_fd_not_regular(tmp, mut=()):
+    # a descriptor that is not a regular file of ours (here: a fake stat says directory) is refused
+    e = Env(tmp)
+    fs = e.fake("stat.sh", 'case "$3" in "%F %u") echo "directory 0"; exit 0;; esac\nexec /usr/bin/stat "$@"\n')
+    r = e.run(e.build(e.metric(GOOD), [("stat_bin=/usr/bin/stat", f"stat_bin={fs}"), *mut]))
+    must(r.returncode == 2 and not e.target.exists(), "a non-regular capture descriptor was accepted")
+
+
 def chk_oversize(tmp, mut=()):
     e = Env(tmp)
     # valid output, then junk to exactly 4 MiB + 1 byte, then the script ends (no SIGPIPE helps here):
@@ -373,9 +401,11 @@ def chk_fifo_target(tmp, mut=()):
     must(r.returncode == 2 and stat.S_ISFIFO(e.target.lstat().st_mode), "a non-regular target was replaced")
 
 
-def fake_stat(e, pattern, uid=54321):
-    """A stat that reports owner `uid` (default: a foreign one) for paths matching `pattern`."""
-    return e.fake("stat.sh", f'case "$4" in {pattern}) [ "$2" = %u ] && {{ echo {uid}; exit 0; }};; esac\n'
+def fake_stat(e, pattern, uid=54321, fd_uid=None):
+    """A stat that reports owner `uid` (default: a foreign one) for paths matching `pattern`; with
+    `fd_uid` it also reports the capture descriptor (`%F %u`) as a regular file of that owner."""
+    fd = f'case "$3" in "%F %u") echo "regular empty file {fd_uid}"; exit 0;; esac\n' if fd_uid is not None else ""
+    return e.fake("stat.sh", fd + f'case "$4" in {pattern}) [ "$2" = %u ] && {{ echo {uid}; exit 0; }};; esac\n'
                   'exec /usr/bin/stat "$@"\n')
 
 
@@ -481,7 +511,7 @@ def _inject(tmp, anchor, where, mut):
 
 def chk_term_after_cleanup(tmp, mut=()):
     # (a) just after the collector cleanup block, while the output is parsed
-    e, r = _inject(tmp, 'out=$(<"$cap")', "before", mut)
+    e, r = _inject(tmp, CAP_ANCHOR, "before", mut)
     must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, f"rc {r.returncode}, lines {e.lines()}")
 
 
@@ -510,7 +540,7 @@ def chk_term_after_rename(tmp, mut=()):
 def chk_uid0(tmp, mut=()):
     e = Env(tmp)
     fid = e.fake("id.sh", "echo 0\n")
-    fs = fake_stat(e, f"{e.dir}", uid=0)  # a root-owned directory: only the uid check can refuse
+    fs = fake_stat(e, f"{e.dir}", uid=0, fd_uid=0)  # root-owned directory and capture: only the uid check can refuse
     r = e.run(e.build(e.metric(GOOD), [("id_bin=/usr/bin/id", f"id_bin={fid}"),
                                       ("stat_bin=/usr/bin/stat", f"stat_bin={fs}"), *mut]))
     must(r.returncode == 2 and not e.target.exists(), "uid 0 accepted")
@@ -539,7 +569,8 @@ def chk_bad_args(tmp, mut=()):
 
 MKTEMP = 'tmp=$(mktemp --suffix=.tmp -- "$dir/.host_update.XXXXXXXX") || die "cannot create a temp file in TEXTFILE_DIR"'
 
-SIGTRAP = "trap 'got_sig=1' HUP INT TERM # MUTATE:sigtrap"
+CAP_READ = "IFS= read -r -d '' -N \"$((max_bytes + 1))\" -u 9 out || : # MUTATE:cap-read"
+SIGTRAP ="trap 'got_sig=1' HUP INT TERM # MUTATE:sigtrap"
 
 # name -> (check, one mutation, or a list of them)
 MUTANTS = {
@@ -554,8 +585,11 @@ MUTANTS = {
     "never-echoed": (chk_never_echoed, ("dropped=$((dropped + 1))", 'dropped=$((dropped + 1)); echo "dropped: $line" >&2')),
     "nul-deleted": (chk_nul_bytes, ("| tr '\\0' '\\001'", "| tr -d '\\0'")),
     "success-canonical": (chk_check_success_canonical, ("then return 1; fi # MUTATE:canonical-success", "then :; fi")),
-    "size-cap": (chk_oversize, ('if [ "$cap_size" -gt "$max_bytes" ]; then oversize=1; else out=$(<"$cap"); fi', 'out=$(<"$cap")')),
-    "size-measured-after-load": (chk_trailing_lf_padding, ("# MUTATE:cap-size", "; out=$(<\"$cap\"); cap_size=${#out}")),
+    "size-cap": (chk_oversize, ('if [ "${#out}" -gt "$max_bytes" ]; then oversize=1; out=""; fi', ":")),
+    "size-measured-after-load": (chk_trailing_lf_padding, (CAP_READ, 'out=$(head -c "$((max_bytes + 1))" <"$cap")')),
+    "cap-reopened-by-pathname": (chk_cap_swapped_after_reap, (CAP_READ, 'out=$(head -c "$((max_bytes + 1))" <"$cap")')),
+    "cap-read-unbounded-by-one": (chk_cap_grown_after_reap, ('-N "$((max_bytes + 1))"', '-N "$max_bytes"')),
+    "cap-fd-not-checked": (chk_cap_fd_not_regular, ('*) die "the capture is not a regular file of ours" ;;', "*) : ;;")),
     "success-duplicate": (chk_success_order, ('[ -n "${seen[$key]+x}" ] || ', "")),
     "success-all": (chk_success_order, ("if [ \"$conv_name\" = host_update_check_success ] && { [ -n \"${seen[$key]+x}\" ] || [ \"$conv_val\" != 1 ]; }; then", "if false; then")),
     "line-cap": (chk_too_many_lines, ('[ "$overflow" -ne 0 ]', "false")),
@@ -592,7 +626,7 @@ MUTANTS = {
     "abs-path": (chk_bad_args, ("[[ $dir =~ $dir_re ]] || die", "true || die")),
 }
 
-CHECKS = [chk_convert, chk_dropping, chk_never_echoed, chk_injection, chk_oversize, chk_trailing_lf_padding, chk_success_order, chk_nul_bytes, chk_check_success_canonical, chk_endless_output,
+CHECKS = [chk_convert, chk_dropping, chk_never_echoed, chk_injection, chk_oversize, chk_cap_swapped_after_reap, chk_cap_grown_after_reap, chk_cap_fd_not_regular, chk_trailing_lf_padding, chk_success_order, chk_nul_bytes, chk_check_success_canonical, chk_endless_output,
           chk_too_many_lines, chk_failure_line, chk_rc0_without_success, chk_missing_metric_script,
           chk_timeout, chk_replaces_old_file, chk_atomic, chk_atomic_no_prior_file, chk_symlink_dir,
           chk_symlink_file, chk_fifo_target, chk_foreign_dir, chk_foreign_file, chk_world_writable_dir, chk_dir_modes, chk_term_during_collector,
@@ -794,6 +828,225 @@ def test_rule_test_accepts_enrollment_and_rejects_everything_else():
         check_rule_enrollment(ex.replace(f'up{{instance=~"{base}"}}', "up"))
 
 
+class MiniProm:
+    """A tiny PromQL evaluator for exactly the shape of the absence rule: instant vectors (dicts keyed
+    by label set), selectors with =, != and =~, time(), max/min by (...), arithmetic with a number,
+    non-bool comparison filters, `unless on (...)`, `and`, `or`. No server needed; precedence is
+    PromQL's (comparison binds tighter than and/unless, which bind tighter than or)."""
+    TOK = re.compile(r'\s*(?:(?P<num>\d+(?:\.\d+)?)|(?P<str>"(?:[^"\\]|\\.)*")|(?P<op>==|!=|>=|<=|=~|[><=+\-(){},])|(?P<id>[A-Za-z_][A-Za-z0-9_:]*))')
+
+    def __init__(self, samples, now):
+        self.samples, self.now = samples, now
+
+    def evaluate(self, expr):  # (a method of this mini parser; it never calls Python's eval)
+        self.t, pos = [], 0
+        expr = expr.strip()
+        while pos < len(expr):
+            m = self.TOK.match(expr, pos)
+            assert m and m.end() > pos, f"cannot tokenize at {expr[pos:pos + 20]!r}"
+            self.t.append(m.group(m.lastgroup))
+            pos = m.end()
+        self.i = 0
+        v = self.p_or()
+        assert self.i == len(self.t), f"trailing tokens {self.t[self.i:]}"
+        return v
+
+    def peek(self):
+        return self.t[self.i] if self.i < len(self.t) else None
+
+    def take(self, want=None):
+        tok = self.peek()
+        assert tok is not None and (want is None or tok == want), f"expected {want!r}, got {tok!r}"
+        self.i += 1
+        return tok
+
+    def p_or(self):
+        left = self.p_set()
+        while self.peek() == "or":
+            self.take()
+            right = self.p_set()
+            left = {**{k: v for k, v in right.items() if k not in left}, **left}  # left wins on equal label sets
+        return left
+
+    def p_set(self):
+        left = self.p_cmp()
+        while self.peek() in ("and", "unless"):
+            kind = self.take()
+            on = None
+            if self.peek() == "on":
+                self.take(); self.take("(")
+                on = [self.take()]
+                while self.peek() == ",":
+                    self.take(); on.append(self.take())
+                self.take(")")
+            right = self.p_cmp()
+
+            def key(k):
+                return frozenset((a, b) for a, b in k if on is None or a in on)
+            rk = {key(k) for k in right}
+            left = {k: v for k, v in left.items() if (key(k) in rk) == (kind == "and")}
+        return left
+
+    def p_cmp(self):
+        left = self.p_add()
+        if self.peek() in ("==", "!=", ">", "<", ">=", "<="):
+            op = self.take()
+            assert self.peek() != "bool", "bool is not part of the shipped shape"
+            right = self.p_add()
+            assert isinstance(right, float)
+            f = {"==": lambda a, b: a == b, "!=": lambda a, b: a != b, ">": lambda a, b: a > b,
+                 "<": lambda a, b: a < b, ">=": lambda a, b: a >= b, "<=": lambda a, b: a <= b}[op]
+            left = {k: v for k, v in left.items() if f(v, right)}
+        return left
+
+    def p_add(self):
+        left = self.p_atom()
+        while self.peek() in ("+", "-"):
+            op = self.take()
+            right = self.p_atom()
+            sign = 1 if op == "+" else -1
+            if isinstance(left, float):
+                left = {k: left + sign * v for k, v in right.items()}
+            else:
+                left = {k: v + sign * right for k, v in left.items()}
+        return left
+
+    def p_atom(self):
+        tok = self.take()
+        if tok == "(":
+            v = self.p_or()
+            self.take(")")
+            return v
+        if re.fullmatch(r"\d+(\.\d+)?", tok):
+            return float(tok)
+        if tok == "time":
+            self.take("("); self.take(")")
+            return float(self.now)
+        if tok in ("max", "min"):
+            self.take("by"); self.take("(")
+            by = [self.take()]
+            while self.peek() == ",":
+                self.take(); by.append(self.take())
+            self.take(")"); self.take("(")
+            inner = self.p_or()
+            self.take(")")
+            groups = {}
+            for k, v in inner.items():
+                groups.setdefault(frozenset((a, b) for a, b in k if a in by), []).append(v)
+            return {k: (max if tok == "max" else min)(vs) for k, vs in groups.items()}
+        return self.selector(tok)
+
+    def selector(self, name):
+        matchers = []
+        if self.peek() == "{":
+            self.take()
+            while self.peek() != "}":
+                lab, op, val = self.take(), self.take(), self.take()
+                matchers.append((lab, op, val[1:-1].replace("\\\\", "\\")))
+                if self.peek() == ",":
+                    self.take()
+            self.take("}")
+        out = {}
+        for s in self.samples:
+            if s["name"] != name:
+                continue
+            ok = True
+            for lab, op, val in matchers:
+                got = s["labels"].get(lab, "")
+                ok = ok and ((op == "=" and got == val) or (op == "!=" and got != val)
+                             or (op == "=~" and re.fullmatch(val, got) is not None))
+            if ok:
+                out[frozenset(s["labels"].items())] = float(s["value"])
+        return out
+
+
+NOW = 1_000_000
+ENROLLED = "(web-1:9100|db-1:9100)"
+
+
+def _s(name, value, **labels):
+    return {"name": name, "value": value, "labels": labels}
+
+
+def _up(inst, v, job="node"):
+    return _s("up", v, instance=inst, job=job)
+
+
+def _mt(inst, age, file="host_update.prom"):
+    return _s("node_textfile_mtime_seconds", NOW - age, instance=inst, job="node", file=file)
+
+
+# name -> (samples, the set of instances that must fire)
+ABSENCE_CASES = {
+    "healthy": ([_up("web-1:9100", 1), _mt("web-1:9100", 100)], set()),
+    "stale file": ([_up("web-1:9100", 1), _mt("web-1:9100", 20000)], {"web-1:9100"}),
+    "up without file": ([_up("web-1:9100", 1)], {"web-1:9100"}),
+    "down": ([_up("db-1:9100", 0)], {"db-1:9100"}),
+    "unenrolled up without file": ([_up("cache-1:9100", 1)], set()),
+    "unenrolled down": ([_up("cache-1:9100", 0)], set()),
+    "multi-job": ([_up("web-1:9100", 0, job="Computers"), _up("db-1:9100", 1, job="node"), _up("cache-1:9100", 1, job="AI"),
+                   _up("ok-1:9100", 1, job="Security"), _mt("ok-1:9100", 5)], {"web-1:9100", "db-1:9100"}),
+    "one instance in two jobs, one up one down, file fresh": (
+        [_up("web-1:9100", 1, job="a"), _up("web-1:9100", 0, job="b"), _mt("web-1:9100", 60)], set()),
+    "two file series, one fresh one stale": (
+        [_up("web-1:9100", 1), _mt("web-1:9100", 60), _mt("web-1:9100", 20000, file="/old/host_update.prom")], {"web-1:9100"}),
+    "other file only": ([_up("web-1:9100", 1), _s("node_textfile_mtime_seconds", NOW - 5, instance="web-1:9100", file="apt.prom")],
+                        {"web-1:9100"}),
+}
+
+
+def absence_results(expr):
+    got = {}
+    for name, (samples, _want) in ABSENCE_CASES.items():
+        vec = MiniProm(samples, NOW).evaluate(expr)
+        got[name] = {dict(k)["instance"] for k, v in vec.items() if v > 0}
+    return got
+
+
+def absence_expected():
+    return {name: want for name, (_s_, want) in ABSENCE_CASES.items()}
+
+
+def _enrolled_expr(expr=None):
+    expr = expr or _absent_expr()
+    return expr.replace(f'up{{instance=~"{PLACEHOLDER}"}}', f'up{{instance=~"{ENROLLED}"}}')
+
+
+def _nth(text, needle, n):
+    idx = -1
+    for _ in range(n + 1):
+        idx = text.index(needle, idx + 1)
+    return idx
+
+
+def test_absence_rule_evaluates_to_the_expected_instances():
+    assert absence_results(_enrolled_expr()) == absence_expected()
+
+
+def test_shipped_placeholder_fires_only_for_stale_files():
+    got = absence_results(_absent_expr())
+    assert got["stale file"] == {"web-1:9100"} and got["up without file"] == set() and got["down"] == set()
+
+
+def test_absence_evaluator_catches_union_breaking_mutants():
+    expr = _enrolled_expr()
+    first = _nth(expr, " or ", 0)
+    second = _nth(expr, " or ", 1)
+    down = expr.index("== 0) + 1")
+    stale_max = expr.index("max by (instance) (time()")
+    mutants = {
+        "first or -> and": expr[:first] + " and " + expr[first + 4:],
+        "second or -> and": expr[:second] + " and " + expr[second + 4:],
+        "min by in the down branch": expr[:expr.rindex("max by (instance) (up{", 0, down)] + "min" + expr[expr.rindex("max by (instance) (up{", 0, down) + 3:],
+        "min by in the stale branch": expr[:stale_max] + "min" + expr[stale_max + 3:],
+        "no + 1": expr.replace(" + 1)", ")", 1),
+        "down compares == 1": expr.replace("== 0) + 1", "== 1) + 1", 1),
+    }
+    for name, bad in mutants.items():
+        assert bad != expr, name
+        assert absence_results(bad) != absence_expected(), f"mutant not caught: {name}"
+
+
 def test_absence_rule_has_a_down_branch_and_an_honest_comment():
     expr = _absent_expr()
     selector_regex(expr)  # two enrolled selectors, the == 0 branch
@@ -931,7 +1184,11 @@ def check_install_steps(sec):
     curl = _at(L, "curl -s http://127.0.0.1:9100/metrics | grep node_textfile_mtime_seconds")
     assert run < curl < timer
     # Debian package: backup, hand edit (no sed), exactly one ARGS line, restart, active, check, timer
-    bak = _at(L, "cp -p /etc/default/prometheus-node-exporter /etc/default/prometheus-node-exporter.bak-")
+    # the backup name is collision-resistant (seconds plus mktemp), the exact path is kept and printed
+    bak = _at(L, "BAK=$(mktemp /etc/default/prometheus-node-exporter.bak-")
+    assert "%Y%m%dT%H%M%S" in L[bak] and ".XXXXXX" in L[bak], "backup name is not collision-resistant"
+    assert L[bak + 1] == 'cp -p /etc/default/prometheus-node-exporter "$BAK"'
+    assert L[bak + 2] == 'echo "backup saved as: $BAK"'
     edit = _at(L, "sudoedit /etc/default/prometheus-node-exporter")
     chk = _at(L, "grep -c '^ARGS=' /etc/default/prometheus-node-exporter")
     rst = _at(L, "systemctl restart prometheus-node-exporter")
@@ -950,8 +1207,10 @@ def check_install_steps(sec):
     assert "rm -f /etc/systemd/system/node_exporter.service.d/textfile.conf" in R
     assert not any(re.match(r"rm\s+-\w*r", ln) or "override.conf" in ln for ln in R), "removes more than the drop-in"
     assert _at(R, "systemctl restart node_exporter") < _at(R, "systemctl is-active node_exporter")
-    assert _at(R, "cp -p /etc/default/prometheus-node-exporter.bak-") < _at(R, "systemctl restart prometheus-node-exporter") \
-        < _at(R, "systemctl is-active prometheus-node-exporter")
+    # the rollback restores the path saved (and printed) at install time, through the variable
+    assert _at(R, "BAK=") < _at(R, 'cp -p "$BAK" /etc/default/prometheus-node-exporter') \
+        < _at(R, "systemctl restart prometheus-node-exporter") < _at(R, "systemctl is-active prometheus-node-exporter")
+    assert not any(".bak-$(date" in ln or ".bak-2" in ln for ln in R + L), "a day-granularity backup name"
     assert "systemctl disable --now host-update-textfile.timer" in command_lines(rb_main)
 
 
@@ -971,10 +1230,13 @@ def _swap(sec, a, b):
 
 def test_install_step_check_bites():
     sec = _install_section()
-    bak = "cp -p /etc/default/prometheus-node-exporter /etc/default/prometheus-node-exporter.bak-$(date +%Y%m%d)"
+    bak = 'BAK=$(mktemp /etc/default/prometheus-node-exporter.bak-"$(date +%Y%m%dT%H%M%S)".XXXXXX)'
     mutants = {
         "no backup": _delete(sec, bak),
         "backup after edit": _swap(sec, bak, "sudoedit /etc/default/prometheus-node-exporter"),
+        "day-granularity clobbering backup": sec.replace(bak, "BAK=/etc/default/prometheus-node-exporter.bak-$(date +%Y%m%d)", 1),
+        "rollback ignores the saved path": sec.replace('cp -p "$BAK" /etc/default/prometheus-node-exporter', "cp -p /etc/default/prometheus-node-exporter.bak-20261130 /etc/default/prometheus-node-exporter", 1),
+        "no printed path": _delete(sec, 'echo "backup saved as: $BAK"'),
         "no ARGS validation": _delete(sec, "grep -c '^ARGS=' /etc/default/prometheus-node-exporter"),
         "no is-active (package)": _delete(sec, "systemctl is-active prometheus-node-exporter"),
         "no is-active (binary)": _delete(sec, "systemctl is-active node_exporter"),

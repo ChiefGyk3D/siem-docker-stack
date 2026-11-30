@@ -148,6 +148,7 @@ envargs=(PATH=/usr/bin:/bin LC_ALL=C "HOME=${HOME-}")
 if [ -n "${STATE_DIRECTORY-}" ]; then envargs+=("STATE_DIRECTORY=$STATE_DIRECTORY"); fi
 if [ -n "${XDG_STATE_HOME-}" ]; then envargs+=("XDG_STATE_HOME=$XDG_STATE_HOME"); fi
 cap=$(mktemp --suffix=.tmp -- "$dir/.host_update.XXXXXXXX") || die "cannot create a temp file in TEXTFILE_DIR"
+exec 9<"$cap" || die "cannot open the capture"
 got_sig=0
 trap 'got_sig=1' HUP INT TERM # MUTATE:sigtrap
 # The collector pipeline runs as a background job in its own process group (set -m), so that a
@@ -160,7 +161,7 @@ set -m
     set -o pipefail
     env -i "${envargs[@]}" "$timeout_bin" --kill-after=10s "${run_timeout}s" "$metric_script" "$tier" "$label" \
         2>/dev/null </dev/null | head -c "$((max_bytes + 1))" | tr '\0' '\001'
-) >"$cap" &
+) >"$cap" 9<&- &
 child=$!
 set +m
 rc=0
@@ -187,13 +188,25 @@ if [ "$got_sig" -ne 0 ]; then
     wait "$child" 2>/dev/null
     rc=143
 fi
-# The byte cap is measured on the raw capture file BEFORE it is loaded: command substitution strips
-# trailing newlines, so measuring the loaded text would let LF padding past the cap.
-cap_size=$("$stat_bin" -c '%s' -- "$cap" 2>/dev/null) || die "cannot stat the capture" # MUTATE:cap-size
-is_uint "$cap_size" || die "unexpected capture size"
-oversize=0
+# The capture is consumed through descriptor 9, opened ONCE before the collector started, on the
+# file this script created itself (mktemp, exclusive). The pathname is never opened again, so a
+# replacement or a symlink swap of the path by a same-account helper cannot change what is read. The
+# descriptor is checked to be a regular file owned by us, and at most max_bytes+1 bytes are read
+# from it: one byte more than the cap fails closed. `read -N` keeps trailing newlines (command
+# substitution would strip them and let LF padding past the cap). A file that is grown in place is
+# read bounded the same way. LIMIT: a same-account helper can still write into the OPEN inode
+# while it is read (that is its own output file by design); the bound and the strict parser contain it.
+cap_fd_info=$("$stat_bin" -L -c '%F %u' -- /proc/self/fd/9 2>/dev/null) || die "cannot stat the capture descriptor"
+case "$cap_fd_info" in
+    "regular file $me" | "regular empty file $me") ;;
+    *) die "the capture is not a regular file of ours" ;;
+esac
+# Read the capture from the already-open descriptor, never by pathname.
 out=""
-if [ "$cap_size" -gt "$max_bytes" ]; then oversize=1; else out=$(<"$cap"); fi
+IFS= read -r -d '' -N "$((max_bytes + 1))" -u 9 out || : # MUTATE:cap-read (EOF before N bytes is the normal case)
+oversize=0
+if [ "${#out}" -gt "$max_bytes" ]; then oversize=1; out=""; fi
+exec 9<&-
 rm -f -- "$cap"
 cap=""
 

@@ -362,9 +362,15 @@ layout. Both end in the same two requirements: the unit is `active` and the metr
 If either fails, stop and roll back (see "Rollback of the node_exporter step").
 
 Debian package. Back the file up first, then edit it by hand with `sudoedit`; do not script the edit.
+The backup name carries the time to the second plus a random suffix (`mktemp` never reuses a name), so
+a second install or repair on the same day cannot overwrite the original. Write down the path it
+prints: the rollback needs exactly that path. (The drop-in of the hand-installed layout is a file only
+this guide creates, so it needs no backup; the rollback removes it.)
 
 ```sh
-cp -p /etc/default/prometheus-node-exporter /etc/default/prometheus-node-exporter.bak-$(date +%Y%m%d)
+BAK=$(mktemp /etc/default/prometheus-node-exporter.bak-"$(date +%Y%m%dT%H%M%S)".XXXXXX)
+cp -p /etc/default/prometheus-node-exporter "$BAK"
+echo "backup saved as: $BAK"
 sudoedit /etc/default/prometheus-node-exporter
 ```
 
@@ -480,10 +486,12 @@ systemctl restart node_exporter
 systemctl is-active node_exporter
 ```
 
-Debian package: restore the dated backup made above (use its real name), then restart and check:
+Debian package: restore the backup made above. In a new shell set `BAK` to the path that was printed as
+"backup saved as" during the install (the edit below is the line to change), then restart and check:
 
 ```sh
-cp -p /etc/default/prometheus-node-exporter.bak-YYYYMMDD /etc/default/prometheus-node-exporter
+BAK=/etc/default/prometheus-node-exporter.bak-SET-THIS-TO-THE-PRINTED-PATH
+cp -p "$BAK" /etc/default/prometheus-node-exporter
 systemctl restart prometheus-node-exporter
 systemctl is-active prometheus-node-exporter
 ```
