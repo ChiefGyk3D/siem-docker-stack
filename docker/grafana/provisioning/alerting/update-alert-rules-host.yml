@@ -1,29 +1,36 @@
-# Host (Debian-family) update collector alerts: stale apt package lists (issue #233).
-# Provisioned PAUSED (isPaused: true).
+# Host (Debian-family) update collector alerts (issues #233, #219, #277). Provisioned PAUSED
+# (isPaused: true).
 #
 # The collector scripts/host-update-metric.sh counts pending updates from the host's own apt
 # lists and never refreshes them, so stale lists would read "nothing pending". It reports
 # host_update_lists_age_seconds (the older of the apt update stamp and the oldest security
 # list) and FAILS CLOSED past its maximum age (default 3 days): it then prints only
-# host_update_check_success value=0i and no age. Hence two rules: the age warning at 2 days
+# host_update_check_success 0 and no age. Hence two rules: the age warning at 2 days
 # (before the hard failure) and the failing-or-missing check rule, which is what a list older
 # than 3 days, a missing stamp or missing lists look like in the data.
 #
-# These rules stay paused until the collector runs on a host (hourly, docs/host-update-collector.md)
-# and its output reaches InfluxDB. How the lines reach InfluxDB is not decided in this repo
-# yet (UNVERIFIED); these rules assume a Telegraf exec input with data_format = "influx" writing
-# to the Telegraf database (datasource influxdb-twingate, as the Synology rules do), where each line
-# becomes a measurement named like the metric with the field `value` and the tags `host` and `tier`.
+# DELIVERY (owner decision 2026-11-30): scripts/host-update-textfile.sh converts the collector's
+# output to Prometheus text format and writes host_update.prom into node_exporter's textfile
+# directory; the Prometheus that already scrapes node_exporter (port 9100) carries it. The series are
+# plain gauges named like the metric, with the labels host, tier (and kind, security on pending).
+# These rules therefore query the Prometheus data source (uid prometheus, the uid infra-alerts.yml
+# uses). docs/host-update-collector.md has the install steps. NOT verified against a live
+# Prometheus yet; that is why every rule stays paused.
 # To enable: set isPaused to false and restart Grafana, or unpause in the UI (a UI change is
 # overwritten by the file on the next provisioning run).
 #
-# LIMIT: both queries group by host. A host that stops reporting entirely drops out of the result,
-# so the rules do NOT alert for that one host. noDataState Alerting fires only when no host at all
-# returns data (and a failing query fires execErrState Alerting). The rules therefore detect stale
-# lists on hosts that still report, and a failing check on hosts that still report it. Detecting a
-# single host that went silent needs a separate per-host absence rule and is an open follow-up.
-# Both rules are quiet (P2 warning, phone false), as the other pending-update health rules;
-# repeat intervals come from the notification policy.
+# PER-HOST ABSENCE (issue #277): the first two rules only see hosts that still publish. The third
+# rule, "Host update textfile stale or missing", fires per instance when the file host_update.prom is
+# older than 3 hours (time() - node_textfile_mtime_seconds, so a dead timer, a refused target or a
+# stopped collector shows), OR when node_exporter of that instance is up but has no host_update.prom
+# series at all (never installed, file deleted). The host list comes from the `up` metric on the
+# node_exporter port (instance =~ ".+:9100"), not from a job name: the scrape jobs here are the
+# per-group file_sd names, so the port is the one stable selector. A host whose node_exporter is
+# down is NOT flagged here (the infrastructure host-down rules own that, and `up == 0` would
+# otherwise double-page). An instance that never had node_exporter scraped is invisible to every
+# Prometheus rule by nature.
+# All rules are quiet (P2 warning, phone false), as the other pending-update health rules; repeat
+# intervals come from the notification policy.
 apiVersion: 1
 
 groups:
@@ -38,14 +45,13 @@ groups:
         data:
           - refId: A
             relativeTimeRange: {from: 21600, to: 0}
-            datasourceUid: influxdb-twingate
+            datasourceUid: prometheus
             model:
               refId: A
-              datasource: {type: influxdb, uid: influxdb-twingate}
-              rawQuery: true
-              resultFormat: time_series
-              query: >-
-                SELECT last("value") FROM "host_update_lists_age_seconds" WHERE time > now() - 6h GROUP BY "host"
+              datasource: {type: prometheus, uid: prometheus}
+              expr: 'max by (host, tier) (host_update_lists_age_seconds)'
+              instant: true
+              range: false
           - refId: B
             datasourceUid: __expr__
             relativeTimeRange: {from: 0, to: 0}
@@ -60,7 +66,7 @@ groups:
         isPaused: true
         annotations:
           summary: "The apt package lists of host {{ $labels.host }} are over 2 days old"
-          description: "Detected for hosts that still report: a host that stops reporting entirely is not detected by this rule. The pending update count of this host is read from lists that are no longer fresh, so it may be too low. Check that apt-daily.timer is running and that apt-get update succeeds on the host. The collector fails closed at 3 days."
+          description: "Detected for hosts that still publish: a host that stops publishing is caught by the rule Host update textfile stale or missing. The pending update count of this host is read from lists that are no longer fresh, so it may be too low. Check that apt-daily.timer is running and that apt-get update succeeds on the host. The collector fails closed at 3 days."
         labels:
           severity: "warning"
           tier: "P2"
@@ -75,14 +81,13 @@ groups:
         data:
           - refId: A
             relativeTimeRange: {from: 21600, to: 0}
-            datasourceUid: influxdb-twingate
+            datasourceUid: prometheus
             model:
               refId: A
-              datasource: {type: influxdb, uid: influxdb-twingate}
-              rawQuery: true
-              resultFormat: time_series
-              query: >-
-                SELECT last("value") FROM "host_update_check_success" WHERE time > now() - 6h GROUP BY "host"
+              datasource: {type: prometheus, uid: prometheus}
+              expr: 'min by (host, tier) (host_update_check_success)'
+              instant: true
+              range: false
           - refId: B
             datasourceUid: __expr__
             relativeTimeRange: {from: 0, to: 0}
@@ -97,7 +102,45 @@ groups:
         isPaused: true
         annotations:
           summary: "The update check of host {{ $labels.host }} is failing"
-          description: "The metric host_update_check_success is 0. Detected for hosts that still report: a host that stops reporting entirely is not detected by this rule, and no data from any host at all also alerts. A common cause is apt package lists or the apt update stamp that are missing or older than the collector maximum (3 days by default), so the host cannot be trusted to report no updates. Check apt-daily.timer and scripts/host-update-metric.sh on the host."
+          description: "The metric host_update_check_success is 0. Detected for hosts that still publish: a host that stops publishing is caught by the rule Host update textfile stale or missing, and no data from any host at all also alerts. A common cause is apt package lists or the apt update stamp that are missing or older than the collector maximum (3 days by default), so the host cannot be trusted to report no updates. The textfile writer also publishes this failure when the metric script times out or prints unusable output. Check apt-daily.timer and scripts/host-update-metric.sh on the host."
+        labels:
+          severity: "warning"
+          tier: "P2"
+          source: "host"
+          alert_group: "updates"
+          update_alert: "true"
+          phone: "false"
+
+      # Per instance: file older than 3 hours, or node_exporter up with no host_update.prom series.
+      # Both branches give 1 for a problem (bool), so one threshold (> 0) covers them.
+      - uid: update-host-textfile-absent
+        title: "Host update textfile stale or missing"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              datasource: {type: prometheus, uid: prometheus}
+              expr: '(max by (instance) (time() - node_textfile_mtime_seconds{file=~"(.*/)?host_update\\.prom"}) > bool 10800) or (max by (instance) (up{instance=~".+:9100"}) == bool 1 unless on (instance) node_textfile_mtime_seconds{file=~"(.*/)?host_update\\.prom"})'
+              instant: true
+              range: false
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: {refId: B, type: reduce, expression: A, reducer: last, settings: {mode: dropNN}}
+          - refId: C
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: {refId: C, type: threshold, expression: B, conditions: [{evaluator: {type: gt, params: [0]}}]}
+        noDataState: Alerting
+        execErrState: Alerting
+        for: 15m
+        isPaused: true
+        annotations:
+          summary: "Host {{ $labels.instance }} has published no fresh host update metrics for over 3 hours"
+          description: "The textfile host_update.prom of this node_exporter is older than 3 hours, or node_exporter is up and has no such file. Check host-update-textfile.timer and its last run (journalctl -u host-update-textfile) on the host, and that the textfile directory in the unit matches node_exporter's --collector.textfile.directory. A host whose node_exporter is down is covered by the infrastructure host-down rules."
         labels:
           severity: "warning"
           tier: "P2"

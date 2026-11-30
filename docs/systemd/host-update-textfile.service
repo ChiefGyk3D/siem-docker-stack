@@ -1,0 +1,53 @@
+# Host update collector -> node_exporter textfile (issue #219). Install by hand as
+# /etc/systemd/system/host-update-textfile.service; see docs/host-update-collector.md, section
+# "Delivery: the node_exporter textfile collector". Edit the textfile directory (twice: ReadWritePaths
+# and the argument), the label and the tier for this host. /opt/siem is the checkout of this
+# repository (root-owned, not writable by others).
+# NOT verified on a real systemd: the hardening below is written from the man pages. Run
+# `systemd-analyze security host-update-textfile.service` and one manual `systemctl start` before
+# enabling the timer.
+[Unit]
+Description=Host update metrics for the node_exporter textfile collector
+
+[Service]
+Type=oneshot
+User=siem-hostupdate
+Group=siem-hostupdate
+# The first-seen state of host-update-metric.sh (STATE_DIRECTORY is exported to the script).
+StateDirectory=host-update-metric
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/siem/scripts/host-update-textfile.sh /var/lib/prometheus/node-exporter web-1 critical
+StandardOutput=journal
+StandardError=journal
+# The script bounds the metric run at 300 s; these bound the whole unit.
+TimeoutStartSec=10min
+TimeoutStopSec=30s
+KillMode=control-group
+SendSIGKILL=yes
+
+# Hardening. No network: `apt-get -s` only reads the local apt lists and dpkg status.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# The ONE writable path outside the state directory: the node_exporter textfile directory.
+ReadWritePaths=/var/lib/prometheus/node-exporter
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+LimitCORE=0

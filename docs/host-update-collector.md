@@ -103,17 +103,21 @@ configuration; a list left behind by a removed security source keeps failing unt
 (or `apt-get clean` of the lists) removes it. Keep the host's `apt-daily` refresh enabled.
 This covers issue #233.
 
-**Alert.** `docker/grafana/provisioning/alerting/update-alert-rules-host.yml` ships two rules, both
-paused until the collector's output reaches InfluxDB (how it gets there is not decided yet): "Host
+**Alert.** `docker/grafana/provisioning/alerting/update-alert-rules-host.yml` ships three rules on the
+Prometheus data source (uid `prometheus`), all paused until the textfile delivery below has run on a
+host and been checked against the live Prometheus: "Host
 apt package lists stale" fires when `host_update_lists_age_seconds` is over 172800 (2 days, the
 warning before the 3-day hard failure), and "Host update check failing or stale" fires on
 `host_update_check_success` of 0, which is what a list older than the maximum or a missing stamp
-look like (the failing run prints no age). Both are P2, phone off.
+look like (the failing run prints no age). The third rule, "Host update textfile stale or missing"
+(issue #277), fires per node_exporter instance when `host_update.prom` is older than 3 hours
+(`time() - node_textfile_mtime_seconds`) or when node_exporter is up and has no such file at all.
+All three are P2, phone off.
 
-**Limit.** Both rules group by host, so they detect problems on hosts that still report. A host that
-stops reporting entirely drops out of the query and is not detected (not detected per host):
-no-data alerting fires only when no host at all returns data. A per-host absence rule is an open
-follow-up (not part of this issue).
+**Limit.** The first two rules group by host, so they see only hosts that still publish: a host that
+stops publishing drops out of their query and is not detected by them. The absence rule closes that
+gap per instance. It does not flag a host whose node_exporter is down (the infrastructure host-down
+rules do), and a host that never had node_exporter scraped is invisible to every Prometheus rule.
 
 To deploy the rules, stage `update-alert-rules-host.yml` with the other alerting files;
 `grafana-deploy.py` has it in `OPTIONAL_FILES` (deployed when staged, skipped when absent).
@@ -213,7 +217,7 @@ user, for example `siem-collector`, with a home directory or a state directory i
 ## Install
 
 systemd timer (`/etc/systemd/system/host-update-metric.service` and `.timer`; the delivery command
-is a placeholder, see below):
+is a placeholder; the SIEM uses the textfile delivery below instead):
 
 ```ini
 [Unit]
@@ -269,14 +273,79 @@ write cannot pile up runs:
 7 * * * * HOST_LABEL=web-1 timeout --kill-after=30s 10m sh -c '/opt/siem/scripts/host-update-metric.sh standard | /opt/siem/deliver-metrics'
 ```
 
-## Delivery is not decided
+## Delivery: the node_exporter textfile collector
 
-This repo does not yet pick how the lines reach InfluxDB. The output is meant to be piped to a writer
-such as `scripts/live-deploy/twingate-influx-write.py` (Twingate collector, PR #227, branch
-`feat/twingate-collector-222`), or read by a Telegraf `exec` input with `data_format = "influx"`.
-That writer accepts only `twingate_` lines today, so reusing it needs a prefix allow-list change; the
-host metrics must not be pointed at it unchanged. Whatever carries them, keep credentials in the
-secret manager and never in argv.
+Owner decision 2026-11-30: no ssh and no new push channel. The metrics reach the SIEM through the
+Prometheus that already scrapes node_exporter (port 9100) on every box, using node_exporter's textfile
+collector. `scripts/host-update-textfile.sh TEXTFILE_DIR LABEL TIER` runs the collector above (this
+script is not changed) with a 300 s timeout, reads at most 4 MiB of its output, converts it with a strict
+parser to Prometheus text format and publishes `TEXTFILE_DIR/host_update.prom` atomically (temp file in
+the same directory, mode 0644, rename).
+
+- **Strict conversion.** Only measurements starting `host_update_`, `host_reboot_` or `host_unattended_`;
+  only the tags `host` (this label), `tier` (this tier), `kind` (`package`) and `security`
+  (`true`/`false`); only `value=<digits>i`. Anything else, duplicates included, is dropped and counted in
+  `host_update_textfile_dropped_lines`; a dropped line is never printed or logged.
+- **Always publishes.** When the collector fails, times out, prints too much or does not report
+  `host_update_check_success 1`, the file holds only `host_update_check_success{host,tier} 0`, so the
+  alert fires instead of an old file looking healthy. The unit then exits 1 (visible in
+  `systemctl status`). `host_update_textfile_written_timestamp_seconds` is in every file.
+- **Refuses** (exit 2, nothing written): uid 0; a textfile directory that is not an absolute plain path,
+  is a symlink, is owned by anyone but root or the running user, or is world-writable without the sticky
+  bit; an existing `host_update.prom` that is a symlink, not a regular file or owned by someone else.
+  A leftover `.host_update.*.tmp` from a killed run is ignored by node_exporter and removed by the next run.
+
+The textfile directory differs per host and is a required argument: for example
+`/var/lib/prometheus/node-exporter` for the Debian-family package, `/var/lib/node_exporter/textfile_collector`
+for a source install. Read it from the running node_exporter (`--collector.textfile.directory`).
+
+### Install (idempotent; privileged steps run as root, edit the three values first)
+
+```sh
+TEXTDIR=/var/lib/prometheus/node-exporter     # node_exporter's --collector.textfile.directory
+LABEL=web-1                                   # the host label
+TIER=critical                                 # critical | standard
+
+# 1. dedicated user (no shell, no home)
+id -u siem-hostupdate >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin siem-hostupdate
+
+# 2. directory: root-owned, sticky, with an ACL for that one user. The sticky bit lets the user
+#    replace only files it owns, so it can touch host_update.prom and nothing else in the directory.
+install -d -o root -g root -m 1755 "$TEXTDIR"
+setfacl -m u:siem-hostupdate:rwx "$TEXTDIR"
+
+# 3. units (the unit has the Debian directory, web-1 and critical; sed the three values)
+sed -e "s#/var/lib/prometheus/node-exporter#$TEXTDIR#g" -e "s#web-1 critical#$LABEL $TIER#" \
+  /opt/siem/docs/systemd/host-update-textfile.service > /etc/systemd/system/host-update-textfile.service
+install -m 0644 /opt/siem/docs/systemd/host-update-textfile.timer /etc/systemd/system/host-update-textfile.timer
+systemctl daemon-reload
+systemctl start host-update-textfile.service          # one manual run first
+systemctl status host-update-textfile.service --no-pager
+systemctl enable --now host-update-textfile.timer
+```
+
+Check: `curl -s http://localhost:9100/metrics | grep -E '^host_update_check_success|^node_textfile_mtime_seconds'`
+shows the series, and `node_textfile_scrape_error` is 0. `install -d -m 1755` on an existing directory
+changes its mode: on a shared directory check first that no other writer relies on deleting other users'
+files (root is not affected by the sticky bit). If another non-root user owns the directory, the script
+refuses it (foreign owner): move that writer to root or give it its own directory.
+`systemd-analyze security host-update-textfile.service` is worth a look; the unit has no network
+(`PrivateNetwork=yes`), and was written from the man pages, not run on a real systemd yet.
+
+Rollback (removes everything the install made):
+
+```sh
+systemctl disable --now host-update-textfile.timer
+rm -f /etc/systemd/system/host-update-textfile.timer /etc/systemd/system/host-update-textfile.service
+systemctl daemon-reload
+rm -f "$TEXTDIR/host_update.prom"
+setfacl -x u:siem-hostupdate "$TEXTDIR"
+userdel siem-hostupdate
+rm -rf /var/lib/host-update-metric        # the first-seen state (systemd StateDirectory)
+```
+
+The sections "Install" above (the older pipe-to-a-delivery-command example) and this one are
+alternatives: use this one for the SIEM; the older example stays for ad hoc runs.
 
 ## What was verified, and what was not
 

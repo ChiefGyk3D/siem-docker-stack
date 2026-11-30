@@ -1,0 +1,522 @@
+"""Guards for scripts/host-update-textfile.sh and its Grafana rules (issue #219, owner decision
+2026-11-30: the host update metrics reach the SIEM through node_exporter's textfile collector).
+
+The shipped script has no test hooks. Every test runs a scratch copy in which only the fixed path
+and limit lines are rewritten (build). A fake metric script stands in for host-update-metric.sh and
+nothing here touches a real host. Each guard is a check function that must pass on the shipped
+script and must FAIL (AssertionError) on a one-line mutant: the revert proof is part of the suite
+(test_mutant_is_caught), and the shipped file is never edited.
+"""
+import os
+import re
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from conftest import REPO_ROOT
+
+SCRIPT = REPO_ROOT / "scripts" / "host-update-textfile.sh"
+RULES = REPO_ROOT / "docker" / "grafana" / "provisioning" / "alerting" / "update-alert-rules-host.yml"
+SERVICE = REPO_ROOT / "docs" / "systemd" / "host-update-textfile.service"
+TIMER = REPO_ROOT / "docs" / "systemd" / "host-update-textfile.timer"
+DOC = REPO_ROOT / "docs" / "host-update-collector.md"
+
+ME = os.getuid()
+METRIC_LINE = 'metric_script="$script_dir/host-update-metric.sh"'
+
+GOOD = (
+    "host_update_pending,host=web-1,tier=critical,kind=package,security=false value=3i\n"
+    "host_update_pending,host=web-1,tier=critical,kind=package,security=true value=1i\n"
+    "host_update_held_back,host=web-1,tier=critical value=0i\n"
+    "host_reboot_required,host=web-1,tier=critical value=1i\n"
+    "host_update_lists_age_seconds,host=web-1,tier=critical value=3600i\n"
+    "host_unattended_last_run_age_seconds,host=web-1,tier=critical value=7200i\n"
+    "host_update_state_ok,host=web-1,tier=critical value=1i\n"
+    "host_update_check_success,host=web-1,tier=critical value=1i"
+)
+GOOD_PROM = {
+    'host_update_pending{host="web-1",tier="critical",kind="package",security="false"} 3',
+    'host_update_pending{host="web-1",tier="critical",kind="package",security="true"} 1',
+    'host_update_held_back{host="web-1",tier="critical"} 0',
+    'host_reboot_required{host="web-1",tier="critical"} 1',
+    'host_update_lists_age_seconds{host="web-1",tier="critical"} 3600',
+    'host_unattended_last_run_age_seconds{host="web-1",tier="critical"} 7200',
+    'host_update_state_ok{host="web-1",tier="critical"} 1',
+    'host_update_check_success{host="web-1",tier="critical"} 1',
+}
+FAIL_PROM = 'host_update_check_success{host="web-1",tier="critical"} 0'
+
+
+class Env:
+    def __init__(self, tmp_path):
+        self.tmp = tmp_path
+        self.dir = tmp_path / "textfile"
+        self.dir.mkdir(mode=0o755)
+        self.target = self.dir / "host_update.prom"
+        self.work = tmp_path / "work"
+        self.work.mkdir()
+
+    def fake(self, name, body):
+        p = self.work / name
+        p.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        p.chmod(0o755)
+        return p
+
+    def metric(self, data=b"", rc=0, body=None):
+        """A fake metric script that prints `data` and exits `rc` (or runs `body`)."""
+        if body is None:
+            d = self.work / "data.bin"
+            d.write_bytes(data if isinstance(data, bytes) else data.encode())
+            body = f"cat {d}\nexit {rc}\n"
+        return self.fake("metric.sh", body)
+
+    def build(self, metric, replace=()):
+        text = SCRIPT.read_text(encoding="utf-8")
+        text = swap(text, METRIC_LINE, f'metric_script="{metric}"')
+        for old, new in replace:
+            text = swap(text, old, new)
+        p = self.work / "host-update-textfile.sh"
+        p.write_text(text, encoding="utf-8")
+        p.chmod(0o755)
+        return p
+
+    def run(self, script, *args, timeout=60, cwd=None):
+        args = args or (str(self.dir), "web-1", "critical")
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.work)}
+        try:
+            return subprocess.run(["/bin/bash", str(script), *args], env=env, capture_output=True,
+                                  timeout=timeout, cwd=cwd)
+        except subprocess.TimeoutExpired as exc:
+            raise AssertionError(f"the script did not finish in {timeout}s") from exc
+
+    def lines(self):
+        return set(self.target.read_text(encoding="utf-8").splitlines())
+
+
+def swap(text, old, new):
+    assert text.count(old) == 1, f"mutation anchor not unique or gone: {old!r}"
+    return text.replace(old, new)
+
+
+def metric_lines(env):
+    """The kept metric lines, without the two textfile bookkeeping series."""
+    return {ln for ln in env.lines() if not ln.startswith("host_update_textfile_")}
+
+
+def must(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+
+# ------------------------------------------------------------------ checks (each takes a mutation)
+def chk_convert(tmp, mut=()):
+    e = Env(tmp)
+    r = e.run(e.build(e.metric(GOOD), mut))
+    must(r.returncode == 0, f"rc {r.returncode} {r.stderr!r}")
+    must(metric_lines(e) == GOOD_PROM, f"unexpected lines {e.lines()}")
+    must("host_update_textfile_dropped_lines 0" in e.lines(), "dropped counter")
+    must(any(l.startswith("host_update_textfile_written_timestamp_seconds ") for l in e.lines()),
+         "timestamp series missing")
+    must(stat.S_IMODE(e.target.stat().st_mode) == 0o644, "mode is not 0644")
+    must(sorted(p.name for p in e.dir.iterdir()) == ["host_update.prom"], "temp file left behind")
+    must(e.target.stat().st_uid == ME, "owner")
+
+
+HOSTILE = [
+    'node_cpu_seconds_total,host=web-1,tier=critical value=1i',          # prefix not allow-listed
+    'evil_host_update_x,host=web-1,tier=critical value=1i',              # prefix inside the name
+    'host_updates_pending,host=web-1,tier=critical value=1i',            # prefix needs the underscore
+    'host_update_Pending,host=web-1,tier=critical value=1i',             # upper case
+    'host_update_x,host=web-1,tier=critical,evil=1 value=1i',            # tag key not allow-listed
+    'host_update_x,host=other,tier=critical value=1i',                   # another host label
+    'host_update_x,host=web-1,tier=standard value=1i',                   # another tier
+    'host_update_x,host=web-1,tier=critical,kind=remote value=1i',       # kind value
+    'host_update_x,host=web-1,tier=critical,security=maybe value=1i',    # security value
+    'host_update_x,host=web-1,host=web-1,tier=critical value=1i',        # duplicate key
+    'host_update_x,tier=critical value=1i',                              # host missing
+    'host_update_x,host=web-1,tier=critical,security=true, value=1i',    # empty tag
+    'host_update_x,host=web-1,tier=critical value=1.5i',                 # float
+    'host_update_x,host=web-1,tier=critical value=-1i',                  # negative
+    'host_update_x,host=web-1,tier=critical value=1',                    # no trailing i
+    'host_update_x,host=web-1,tier=critical value=1e3i',                 # exponent
+    'host_update_x,host=web-1,tier=critical value=1i 1700000000',        # timestamp
+    'host_update_x,host=web-1,tier=critical other=1i',                   # other field key
+    'host_update_x,host=web-1,tier=critical value=1i,evil="x"',          # second field
+    'host_update_x,host=web-1,tier=critical value=1i\r',                 # carriage return
+    'host_update_x,host=web-1,tier=critical value=1iX',                  # trailing junk
+    'host_update_x,host=we"b-1,tier=critical value=1i',                  # quote in a tag
+    'host_update_x{host="web-1"} 1',                                     # not line protocol
+    'host_update_y,host=web-1,tier=critical value=2i',                   # duplicate series
+]
+
+
+Y_LINE = 'host_update_y,host=web-1,tier=critical value=1i'
+
+
+def chk_dropping(tmp, mut=()):
+    e = Env(tmp)
+    payload = Y_LINE + "\n" + "\n".join(HOSTILE) + "\n" + GOOD + "\n"
+    r = e.run(e.build(e.metric(payload), mut))
+    must(r.returncode == 0, f"rc {r.returncode}")
+    got = metric_lines(e)
+    must(got == GOOD_PROM | {'host_update_y{host="web-1",tier="critical"} 1'}, f"kept {sorted(got)}")
+    must(f"host_update_textfile_dropped_lines {len(HOSTILE)}" in e.lines(), "dropped count")
+
+
+def chk_never_echoed(tmp, mut=()):
+    e = Env(tmp)
+    payload = "host_update_x,host=web-1,tier=critical,evil=SECRETMARK value=1i\nSECRETMARK2\n" + GOOD + "\n"
+    r = e.run(e.build(e.metric(payload), mut))
+    must(r.returncode == 0, "rc")
+    must(b"SECRETMARK" not in r.stdout + r.stderr, "a dropped line was echoed")
+    must("SECRETMARK" not in e.target.read_text(encoding="utf-8"), "a dropped line reached the file")
+
+
+def chk_injection(tmp, mut=()):
+    e = Env(tmp)
+    # a newline inside a tag value turns into a second line; neither may smuggle a series in
+    payload = ('host_update_x,host=web-1,tier=critical,kind=package\nfoo{evil="1"} 9 value=1i\n'
+               'host_update_z,host=web-1,tier=critical value=1i\r\nup 1\n'
+               'host_update_w,host=web-1,tier=critical value=1i\n# HELP x y\n' + GOOD + "\n")
+    r = e.run(e.build(e.metric(payload), mut))
+    must(r.returncode == 0, "rc")
+    text = e.target.read_text(encoding="utf-8")
+    must("evil" not in text and "\nup " not in text and "# HELP" not in text, f"injected text: {text!r}")
+    must('host_update_w{host="web-1",tier="critical"} 1' in e.lines(), "a valid line was lost")
+    must('host_update_z{' not in text, "line with a carriage return was kept")
+
+
+def chk_oversize(tmp, mut=()):
+    e = Env(tmp)
+    # valid output, then junk to exactly 4 MiB + 1 byte, then the script ends (no SIGPIPE helps here):
+    # the size check alone must refuse it
+    head = (GOOD + "\n").encode()
+    r = e.run(e.build(e.metric(head + b"x" * (4194305 - len(head))), mut))
+    must(r.returncode == 1, f"rc {r.returncode}")
+    must(metric_lines(e) == {FAIL_PROM}, f"lines {metric_lines(e)}")
+
+
+def chk_endless_output(tmp, mut=()):
+    e = Env(tmp)
+    r = e.run(e.build(e.metric(body="exec yes host_update_x\n"), mut), timeout=60)
+    must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, "endless output was not cut off")
+
+
+def chk_too_many_lines(tmp, mut=()):
+    e = Env(tmp)
+    body = (f'printf "%s\\n" "{GOOD}"\n'
+            'i=0; while [ "$i" -lt 500 ]; do echo "host_update_n$i,host=web-1,tier=critical value=1i"; '
+            'i=$((i+1)); done\n')
+    r = e.run(e.build(e.metric(body=body), mut))
+    must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, "line cap")
+
+
+def chk_failure_line(tmp, mut=()):
+    e = Env(tmp)
+    # the metric script fails: its own failure line, plus (hostile) healthy-looking lines
+    r = e.run(e.build(e.metric(GOOD + "\n", rc=1), mut))
+    must(r.returncode == 1, f"rc {r.returncode}")
+    must(metric_lines(e) == {FAIL_PROM}, f"file must hold only the failure line: {e.lines()}")
+    must(any(l.startswith("host_update_textfile_written_timestamp_seconds ") for l in e.lines()), "timestamp")
+
+
+def chk_rc0_without_success(tmp, mut=()):
+    e = Env(tmp)
+    out = GOOD.rsplit("\n", 1)[0]
+    r = e.run(e.build(e.metric(out), mut))
+    must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, "exit 0 without check_success 1 must fail closed")
+
+
+def chk_missing_metric_script(tmp, mut=()):
+    e = Env(tmp)
+    r = e.run(e.build(e.work / "does-not-exist.sh", mut))
+    must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, "missing metric script must publish the failure line")
+
+
+def chk_timeout(tmp, mut=()):
+    e = Env(tmp)
+    r = e.run(e.build(e.metric(body="exec sleep 30\n"), [("run_timeout=300", "run_timeout=1"), *mut]), timeout=25)
+    must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, "a hung metric script must publish the failure line")
+
+
+def chk_replaces_old_file(tmp, mut=()):
+    e = Env(tmp)
+    e.target.write_text("old\n")
+    e.target.chmod(0o600)
+    r = e.run(e.build(e.metric(GOOD), mut))
+    must(r.returncode == 0 and "old" not in e.target.read_text(), "old file not replaced")
+    must(stat.S_IMODE(e.target.stat().st_mode) == 0o644, "mode is not 0644")
+
+
+KILL_WRITE = ('printf \'%s\\n\' "$body" >"$tmp" || die "write failed"',
+              'printf \'%s\\n\' "$body" | head -c 40 >"$tmp"; kill -9 $$')
+
+
+def chk_atomic(tmp, mut=()):
+    e = Env(tmp)
+    e.target.write_text("host_update_check_success 1\n")
+    e.target.chmod(0o644)
+    r = e.run(e.build(e.metric(GOOD), [KILL_WRITE, *mut]))
+    must(r.returncode != 0, "the fake kill did not happen")
+    must(e.target.read_text() == "host_update_check_success 1\n", "the published file was touched by a killed run")
+    leftovers = [p.name for p in e.dir.iterdir() if p.name != "host_update.prom"]
+    must(all(n.startswith(".host_update.") and n.endswith(".tmp") for n in leftovers),
+         f"unsafe leftover names {leftovers}")
+    must(not any(n.endswith(".prom") for n in leftovers), "a partial .prom file exists")
+    # the next normal run removes the stale temp file and publishes
+    r2 = e.run(e.build(e.metric(GOOD), mut))
+    must(r2.returncode == 0 and sorted(p.name for p in e.dir.iterdir()) == ["host_update.prom"], "stale temp not cleaned")
+
+
+def chk_atomic_no_prior_file(tmp, mut=()):
+    e = Env(tmp)
+    e.run(e.build(e.metric(GOOD), [KILL_WRITE, *mut]))
+    must(not e.target.exists(), "a killed first run left a host_update.prom")
+
+
+def chk_symlink_dir(tmp, mut=()):
+    e = Env(tmp)
+    real = tmp / "real"
+    real.mkdir(mode=0o755)
+    link = tmp / "link"
+    link.symlink_to(real)
+    r = e.run(e.build(e.metric(GOOD), mut), str(link), "web-1", "critical")
+    must(r.returncode == 2, f"rc {r.returncode}")
+    must(list(real.iterdir()) == [], "wrote through a symlinked directory")
+
+
+def chk_symlink_file(tmp, mut=()):
+    e = Env(tmp)
+    victim = tmp / "victim"
+    victim.write_text("keep\n")
+    e.target.symlink_to(victim)
+    r = e.run(e.build(e.metric(GOOD), mut))
+    must(r.returncode == 2 and victim.read_text() == "keep\n" and e.target.is_symlink(), "symlinked file accepted")
+
+
+def chk_fifo_target(tmp, mut=()):
+    e = Env(tmp)
+    os.mkfifo(e.target)
+    r = e.run(e.build(e.metric(GOOD), mut))
+    must(r.returncode == 2 and stat.S_ISFIFO(e.target.lstat().st_mode), "a non-regular target was replaced")
+
+
+def fake_stat(e, pattern, uid=54321):
+    """A stat that reports owner `uid` (default: a foreign one) for paths matching `pattern`."""
+    return e.fake("stat.sh", f'case "$4" in {pattern}) [ "$2" = %u ] && {{ echo {uid}; exit 0; }};; esac\n'
+                  'exec /usr/bin/stat "$@"\n')
+
+
+def chk_foreign_dir(tmp, mut=()):
+    e = Env(tmp)
+    fs = fake_stat(e, f"{e.dir}")
+    r = e.run(e.build(e.metric(GOOD), [("stat_bin=/usr/bin/stat", f"stat_bin={fs}"), *mut]))
+    must(r.returncode == 2 and not e.target.exists(), "foreign-owned directory accepted")
+
+
+def chk_foreign_file(tmp, mut=()):
+    e = Env(tmp)
+    e.target.write_text("theirs\n")
+    fs = fake_stat(e, "*/host_update.prom")
+    r = e.run(e.build(e.metric(GOOD), [("stat_bin=/usr/bin/stat", f"stat_bin={fs}"), *mut]))
+    must(r.returncode == 2 and e.target.read_text() == "theirs\n", "foreign-owned file replaced")
+
+
+def chk_world_writable_dir(tmp, mut=()):
+    e = Env(tmp)
+    e.dir.chmod(0o777)
+    r = e.run(e.build(e.metric(GOOD), mut))
+    must(r.returncode == 2 and not e.target.exists(), "world-writable directory accepted")
+    e.dir.chmod(0o1777)
+    r = e.run(e.build(e.metric(GOOD), mut))
+    must(r.returncode == 0, "a sticky shared directory must be accepted")
+
+
+def chk_uid0(tmp, mut=()):
+    e = Env(tmp)
+    fid = e.fake("id.sh", "echo 0\n")
+    fs = fake_stat(e, f"{e.dir}", uid=0)  # a root-owned directory: only the uid check can refuse
+    r = e.run(e.build(e.metric(GOOD), [("id_bin=/usr/bin/id", f"id_bin={fid}"),
+                                      ("stat_bin=/usr/bin/stat", f"stat_bin={fs}"), *mut]))
+    must(r.returncode == 2 and not e.target.exists(), "uid 0 accepted")
+
+
+def chk_bad_args(tmp, mut=()):
+    e = Env(tmp)
+    s = e.build(e.metric(GOOD), mut)
+    bad = [
+        (),
+        (str(e.dir), "web-1"),
+        (str(e.dir), "web-1", "weird"),
+        (str(e.dir), "we b", "critical"),
+        (str(e.dir), "web-1", "critical", "extra"),
+        ("relative/dir", "web-1", "critical"),
+        (str(e.dir) + "/../textfile", "web-1", "critical"),
+        (str(tmp / "missing"), "web-1", "critical"),
+    ]
+    for a in bad:
+        r = subprocess.run(["/bin/bash", str(s), *a], env={"PATH": "/usr/bin:/bin"}, capture_output=True, timeout=30)
+        must(r.returncode == 2, f"args {a} gave rc {r.returncode}")
+    must(list(e.dir.iterdir()) == [], "a refused run wrote something")
+    r = e.run(s, "textfile", "web-1", "critical", cwd=tmp)  # relative, and it exists
+    must(r.returncode == 2 and list(e.dir.iterdir()) == [], "a relative directory was accepted")
+
+
+MKTEMP = 'tmp=$(mktemp --suffix=.tmp -- "$dir/.host_update.XXXXXXXX") || die "cannot create a temp file in TEXTFILE_DIR"'
+
+# name -> (check, one mutation, or a list of them)
+MUTANTS = {
+    "name-allowlist": (chk_dropping, ("(host_update|host_reboot|host_unattended)_[a-z_]{1,64}$'", "(host_update|host_reboot|host_unattended|[a-z]+)_[a-z_]{1,64}$'")),
+    "tag-key-allowlist": (chk_dropping, ("*) return 1 ;; # MUTATE:tagkey", "*) ;;")),
+    "value-strict": (chk_dropping, ("[0-9]{1,15})i$'", "[0-9.e-]{1,15})i$'")),
+    "value-anchor": (chk_injection, ("[0-9]{1,15})i$'", "[0-9]{1,15})i'")),
+    "host-must-match": (chk_dropping, ('[ -z "$h" ] && [ "$v" = "$label" ] || return 1', '[ -z "$h" ] || return 1')),
+    "tier-must-match": (chk_dropping, ('[ -z "$ti" ] && [ "$v" = "$tier" ] || return 1', '[ -z "$ti" ] || return 1')),
+    "duplicate": (chk_dropping, ('[ -z "${seen[$key]+x}" ] || return 1', "true")),
+    "empty-tag": (chk_dropping, ("*, | *,,*) return 1 ;;", "*, | *,,*) ;;")),
+    "never-echoed": (chk_never_echoed, ("dropped=$((dropped + 1))", 'dropped=$((dropped + 1)); echo "dropped: $line" >&2')),
+    "size-cap": (chk_oversize, ('[ "${#out}" -gt "$max_bytes" ]', "false")),
+    "line-cap": (chk_too_many_lines, ('[ "$overflow" -ne 0 ]', "false")),
+    "failure-line": (chk_failure_line, ("# MUTATE:failure-line", ";kept=()")),
+    "rc-checked": (chk_failure_line, ('[ "$rc" -ne 0 ] ||', "false ||")),
+    "success-required": (chk_rc0_without_success, ('[ "$ok1" -ne 1 ]', "false")),
+    "timeout": (chk_timeout, ('"$timeout_bin" --kill-after=10s "${run_timeout}s"', "")),
+    "atomic": (chk_atomic, (MKTEMP, 'tmp="$target"; : >"$target"')),
+    "atomic-first-run": (chk_atomic_no_prior_file, (MKTEMP, 'tmp="$target"; : >"$target"')),
+    "stale-cleanup": (chk_atomic, ('[ "$stale_owner" = "$me" ] && rm -f -- "$stale"', "true")),
+    "mode-0644": (chk_convert, ('chmod 0644 -- "$tmp" || die "chmod failed" # MUTATE:chmod', "true")),
+    # the world-writable check also refuses a symlink (stat reports the link's own 0777), so the
+    # mutant removes both: the symlink check is the one that names the reason
+    "symlink-dir": (chk_symlink_dir, [('[ ! -L "$dir" ] || die "TEXTFILE_DIR is a symlink"', "true"),
+                                      ('[ $((8#$dir_mode & 8#0002)) -ne 0 ] &&', "false &&")]),
+    "symlink-file": (chk_symlink_file, ('[ ! -L "$target" ] || die "$target_name is a symlink"', "true")),
+    "not-regular-file": (chk_fifo_target, ('[ -f "$target" ] || die "$target_name is not a regular file"', "true")),
+    "foreign-dir": (chk_foreign_dir, ('0 | "$me") ;;', '*) ;;')),
+    "foreign-file": (chk_foreign_file, ('[ "$file_owner" = "$me" ] || die "$target_name is owned by another user"', "true")),
+    "world-writable": (chk_world_writable_dir, ('[ $((8#$dir_mode & 8#0002)) -ne 0 ] &&', "false &&")),
+    "uid0": (chk_uid0, ('[ "$me" -ne 0 ] || die', "true || die")),
+    "dir-dotdot": (chk_bad_args, ("*/../*) die", "*/../*) true")),
+    "tier-arg": (chk_bad_args, ('*) die "tier must be critical or standard" ;;', "*) true ;;")),
+    "abs-path": (chk_bad_args, ("[[ $dir =~ $dir_re ]] || die", "true || die")),
+}
+
+CHECKS = [chk_convert, chk_dropping, chk_never_echoed, chk_injection, chk_oversize, chk_endless_output,
+          chk_too_many_lines, chk_failure_line, chk_rc0_without_success, chk_missing_metric_script,
+          chk_timeout, chk_replaces_old_file, chk_atomic, chk_atomic_no_prior_file, chk_symlink_dir,
+          chk_symlink_file, chk_fifo_target, chk_foreign_dir, chk_foreign_file, chk_world_writable_dir, chk_uid0, chk_bad_args]
+
+
+def test_script_exists_and_is_executable():
+    assert SCRIPT.is_file() and os.access(SCRIPT, os.X_OK)
+    assert SCRIPT.read_text(encoding="utf-8").startswith("#!/bin/bash\n")
+
+
+def test_uid_is_not_root_for_the_real_runs():
+    if ME == 0:
+        pytest.fail("run the tests as an unprivileged user: the script refuses uid 0")
+
+
+@pytest.mark.parametrize("check", CHECKS, ids=lambda c: c.__name__)
+def test_guard(check, tmp_path):
+    check(tmp_path)
+
+
+@pytest.mark.parametrize("name", sorted(MUTANTS))
+def test_mutant_is_caught(name, tmp_path):
+    check, mutation = MUTANTS[name]
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "bad").mkdir()
+    check(tmp_path / "ok")
+    mutations = mutation if isinstance(mutation, list) else [mutation]
+    with pytest.raises(AssertionError):
+        check(tmp_path / "bad", mutations)
+
+
+def test_mutants_cover_every_check():
+    covered = {c for c, _ in MUTANTS.values()}
+    # these are plain behavior checks; a mutant exists for every guard that can be mutated in one line
+    assert {chk_dropping, chk_injection, chk_oversize, chk_failure_line, chk_atomic, chk_symlink_dir,
+            chk_foreign_file, chk_uid0, chk_bad_args, chk_timeout} <= covered
+
+
+# ------------------------------------------------------------------ the Grafana rules
+def _rules():
+    data = yaml.safe_load(RULES.read_text(encoding="utf-8"))
+    assert data["apiVersion"] == 1
+    (group,) = data["groups"]
+    assert group["folder"] == "Update Alerts"
+    return {r["uid"]: r for r in group["rules"]}
+
+
+def check_rule_file(rules):
+    assert set(rules) == {"update-host-lists-stale", "update-host-check-failing", "update-host-textfile-absent"}
+    for uid, r in rules.items():
+        assert r["isPaused"] is True, uid
+        q = next(d for d in r["data"] if d["refId"] == "A")
+        assert q["datasourceUid"] == "prometheus", uid
+        assert q["model"]["datasource"] == {"type": "prometheus", "uid": "prometheus"}, uid
+        assert "influx" not in str(r["data"]).lower(), uid
+        assert r["labels"] == {"severity": "warning", "tier": "P2", "source": "host", "alert_group": "updates",
+                               "update_alert": "true", "phone": "false"}, uid
+        assert r["noDataState"] == "Alerting" and r["execErrState"] == "Alerting", uid
+
+
+def test_rule_file_all_paused_prometheus_uid():
+    check_rule_file(_rules())
+
+
+def test_rule_file_check_bites():
+    for mutate in (lambda r: r["update-host-lists-stale"].__setitem__("isPaused", False),
+                   lambda r: r["update-host-check-failing"]["data"][0].__setitem__("datasourceUid", "influxdb-twingate"),
+                   lambda r: r["update-host-textfile-absent"]["labels"].__setitem__("phone", "true")):
+        rules = _rules()
+        mutate(rules)
+        with pytest.raises(AssertionError):
+            check_rule_file(rules)
+
+
+def test_rule_expressions_keep_their_meaning():
+    rules = _rules()
+    ex = {u: next(d for d in r["data"] if d["refId"] == "A")["model"]["expr"] for u, r in rules.items()}
+    assert "host_update_lists_age_seconds" in ex["update-host-lists-stale"]
+    assert "host_update_check_success" in ex["update-host-check-failing"]
+    c = lambda u: next(d for d in rules[u]["data"] if d["refId"] == "C")["model"]["conditions"][0]["evaluator"]
+    assert c("update-host-lists-stale") == {"type": "gt", "params": [172800]}
+    assert c("update-host-check-failing") == {"type": "lt", "params": [1]}
+    absent = ex["update-host-textfile-absent"]
+    assert "node_textfile_mtime_seconds" in absent and "host_update" in absent and "10800" in absent
+    assert "up{" in absent and "unless" in absent
+
+
+def test_router_allow_list_has_the_new_title():
+    import json
+    wf = json.loads((REPO_ROOT / "n8n" / "grafana-alert-router.json").read_text(encoding="utf-8"))
+    js = next(n["parameters"]["jsCode"] for n in wf["nodes"] if "ALLOWED_ALERTNAMES = [" in n.get("parameters", {}).get("jsCode", ""))
+    listed = set(re.findall(r"'([^']*)'", re.search(r"const ALLOWED_ALERTNAMES = \[(.*?)\];", js, re.S).group(1)))
+    for r in _rules().values():
+        assert r["title"] in listed, r["title"]
+
+
+# ------------------------------------------------------------------ the systemd units
+def test_units_are_sandboxed_hourly_and_scoped():
+    svc = SERVICE.read_text(encoding="utf-8")
+    tim = TIMER.read_text(encoding="utf-8")
+    for needle in ("Type=oneshot", "User=siem-hostupdate", "StateDirectory=host-update-metric",
+                   "NoNewPrivileges=yes", "ProtectSystem=strict", "TimeoutStartSec=", "TimeoutStopSec=",
+                   "PrivateNetwork=yes", "ReadWritePaths=/var/lib/prometheus/node-exporter",
+                   "ExecStart=/opt/siem/scripts/host-update-textfile.sh /var/lib/prometheus/node-exporter "):
+        assert needle in svc, needle
+    assert "RandomizedDelaySec=" in tim and "OnCalendar=hourly" in tim and "Unit=host-update-textfile.service" in tim
+    assert "WantedBy=timers.target" in tim
+    # only ONE ReadWritePaths entry: the textfile dir
+    assert len(re.findall(r"^ReadWritePaths=", svc, re.M)) == 1
+
+
+def test_doc_describes_delivery_not_undecided():
+    flat = " ".join(DOC.read_text(encoding="utf-8").split())
+    assert "Delivery is not decided" not in flat
+    assert "host-update-textfile.sh" in flat and "textfile" in flat.lower()
+    assert "host-update-textfile.service" in flat

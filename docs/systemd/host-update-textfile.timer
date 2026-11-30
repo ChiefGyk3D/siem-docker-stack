@@ -1,0 +1,13 @@
+# Hourly host update collector run (issue #219). The alert rules assume one run per hour; the
+# absence rule fires after 3 hours without a fresh file.
+[Unit]
+Description=Hourly host update metrics for the node_exporter textfile collector
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=300
+Persistent=true
+Unit=host-update-textfile.service
+
+[Install]
+WantedBy=timers.target
