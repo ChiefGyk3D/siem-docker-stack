@@ -27,8 +27,10 @@
 #
 # Signals: HUP, INT and TERM during the collector run stop and reap the whole collector process
 # group (TERM, then KILL after 5 s) and the failure line is published (exit 1). A signal during the
-# write phase is deferred to the rename: a signal that arrived before it publishes the failure line
-# instead (exit 1); one that arrives after it leaves the whole file alone and only makes the
+# write phase is deferred to the rename: a signal that arrived before the final check publishes the
+# failure line instead (exit 1). The final check and the rename are one critical section with
+# HUP/INT/TERM ignored: a signal that arrives INSIDE it is dropped (the file is whole and healthy,
+# the run exits normally); one that arrives after the rename leaves the file alone and only makes the
 # exit 1. SIGKILL cannot be handled: it leaves at most a .host_update.*.tmp file (never a partial host_update.prom) and publishes nothing,
 # so the absence rule fires.
 #
@@ -283,6 +285,10 @@ chmod 0644 -- "$tmp" || die "chmod failed" # MUTATE:chmod
 printf '%s\n' "$body" >"$tmp" || die "write failed"
 # A HUP, INT or TERM that arrived since the collector run (parsing, sorting, writing) is honored
 # here, immediately before the rename: the failure line is published instead and the run exits 1.
+# From here to the rename is ONE critical section: HUP, INT and TERM are ignored, so no signal can
+# fall between the check and the rename. A signal that arrives inside it is dropped (the file is
+# whole and healthy, and the run exits normally); the flag set earlier was already honored by the check.
+trap '' HUP INT TERM # MUTATE:crit-begin
 if [ "$got_sig" -ne 0 ] && [ "$failed" -eq 0 ]; then # MUTATE:pre-rename
     failed=1
     kept=("host_update_check_success{host=\"$label\",tier=\"$tier\"} 0")
@@ -291,7 +297,8 @@ if [ "$got_sig" -ne 0 ] && [ "$failed" -eq 0 ]; then # MUTATE:pre-rename
 fi
 mv -T -f -- "$tmp" "$target" || die "cannot publish $target_name"
 tmp=""
-# After the rename the file is whole and is not touched again; a signal that arrived since the last
-# check only changes the exit code (the run was terminated).
+trap 'got_sig=1' HUP INT TERM
+# After the rename the file is whole and is not touched again; a signal that arrived before the
+# critical section (and so was honored) or after it only makes the exit code 1 (the run was terminated).
 if [ "$got_sig" -ne 0 ]; then failed=1; fi # MUTATE:post-rename
 exit "$failed"

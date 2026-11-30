@@ -297,9 +297,11 @@ the same directory, mode 0644, rename).
   A leftover `.host_update.*.tmp` from a killed run is ignored by node_exporter and removed by the next run.
 - **Signals.** SIGHUP, SIGINT or SIGTERM (for example `systemctl stop`) during the collector run stops
   and reaps the whole collector (TERM, KILL after 5 s) and publishes the failure line (exit 1). A signal
-  that arrives later (parsing, writing) is honored immediately before the rename: the failure line is
-  published instead and the run exits 1; a signal after the rename leaves the whole file alone and only
-  makes the exit code 1 (the run was terminated). SIGKILL cannot be
+  that arrives later (parsing, writing) is honored at a final check: the failure line is published
+  instead and the run exits 1. That check and the rename are one critical section with HUP, INT and
+  TERM ignored: a signal that arrives inside it is dropped (the file is whole and healthy and the run
+  exits normally, 0 or 1 as the collector result says); a signal after the rename leaves the file alone
+  and only makes the exit code 1. SIGKILL cannot be
   handled: nothing is published (at most a `.tmp` file is left, never a partial `host_update.prom`), and
   the absence rule fires once the old file is 3 hours old.
 
@@ -336,8 +338,19 @@ systemctl enable --now host-update-textfile.timer
 instances listed in its regex. In `update-alert-rules-host.yml` the expression of
 `update-host-textfile-absent` ships with the placeholder `NOT_ENROLLED_EDIT_ME`, which matches no
 instance, so nothing fires for hosts that have no timer yet. When you install a host, add its instance
-as Prometheus labels it to that regex in the same change, for example `up{instance=~"(web-1:9100|db-1:9100)"}`,
-then redeploy the rule file. Unpause only after every installed host is in the list.
+as Prometheus labels it to that regex in the same change. Write each dot of a name or IP as `\\.`
+(a backslash pair and a dot) in the YAML file, which is single-quoted: YAML keeps both backslashes,
+the PromQL string turns the pair into one backslash, and the regex then has `\.`, a literal dot. A bare
+dot is a wildcard (`host.example` would also match `hostXexample`) and the repository test refuses it. The
+exact text, one host and then two:
+
+```
+up{instance=~"192\\.0\\.2\\.10:9100"}
+up{instance=~"(web-1:9100|192\\.0\\.2\\.10:9100)"}
+```
+
+The test accepts the rule either unenrolled (`NOT_ENROLLED_EDIT_ME`) or with such a list, and refuses
+wildcards, anchors, empty alternatives and entries without a port. Then redeploy the rule file. Unpause only after every installed host is in the list.
 
 Check: `curl -s http://localhost:9100/metrics | grep -E '^host_update_check_success|^node_textfile_mtime_seconds'`
 shows the series, and `node_textfile_scrape_error` is 0. `install -d -m 1755` on an existing directory

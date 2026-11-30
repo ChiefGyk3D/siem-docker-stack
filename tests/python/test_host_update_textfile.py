@@ -427,9 +427,17 @@ def chk_term_before_rename(tmp, mut=()):
     must(sorted(x.name for x in e.dir.iterdir()) == ["host_update.prom"], "temp left")
 
 
+def chk_term_inside_critical_section(tmp, mut=()):
+    # (d) immediately before the mv: the signal is dropped, the file is whole and healthy, exit 0
+    e, r = _inject(tmp, 'mv -T -f -- "$tmp" "$target" || die "cannot publish $target_name"', "before", mut)
+    must(r.returncode == 0, f"rc {r.returncode}")
+    must(metric_lines(e) == GOOD_PROM, "a signal inside the critical section changed the published file")
+    must(sorted(x.name for x in e.dir.iterdir()) == ["host_update.prom"], "temp left")
+
+
 def chk_term_after_rename(tmp, mut=()):
     # (c) after the rename: the file is whole and untouched, the run still exits 1
-    e, r = _inject(tmp, "# After the rename the file is whole and is not touched again; a signal that arrived since the last", "before", mut)
+    e, r = _inject(tmp, "# After the rename the file is whole and is not touched again;", "before", mut)
     must(r.returncode == 1, f"rc {r.returncode}")
     must(metric_lines(e) == GOOD_PROM, "a TERM after the rename must not touch the published file")
 
@@ -506,6 +514,7 @@ MUTANTS = {
     "term-before-rename": (chk_term_before_rename, ('if [ "$got_sig" -ne 0 ] && [ "$failed" -eq 0 ]; then # MUTATE:pre-rename', "if false; then")),
     "term-write-phase": (chk_term_during_write, ('if [ "$got_sig" -ne 0 ] && [ "$failed" -eq 0 ]; then # MUTATE:pre-rename', "if false; then")),
     "term-after-rename": (chk_term_after_rename, ('if [ "$got_sig" -ne 0 ]; then failed=1; fi # MUTATE:post-rename', "true")),
+    "critical-section": (chk_term_inside_critical_section, ("trap '' HUP INT TERM # MUTATE:crit-begin", "true")),
     "term-kills-group": (chk_term_during_collector, [("    sig_job TERM\n", "    true\n"), ("    sig_job KILL\n", "    true\n")]),
     "uid0": (chk_uid0, ('[ "$me" -ne 0 ] || die', "true || die")),
     "dir-dotdot": (chk_bad_args, ("*/../*) die", "*/../*) true")),
@@ -517,7 +526,7 @@ CHECKS = [chk_convert, chk_dropping, chk_never_echoed, chk_injection, chk_oversi
           chk_too_many_lines, chk_failure_line, chk_rc0_without_success, chk_missing_metric_script,
           chk_timeout, chk_replaces_old_file, chk_atomic, chk_atomic_no_prior_file, chk_symlink_dir,
           chk_symlink_file, chk_fifo_target, chk_foreign_dir, chk_foreign_file, chk_world_writable_dir, chk_dir_modes, chk_term_during_collector,
-          chk_term_during_write, chk_term_after_cleanup, chk_term_before_rename, chk_term_after_rename, chk_uid0, chk_bad_args]
+          chk_term_during_write, chk_term_after_cleanup, chk_term_before_rename, chk_term_after_rename, chk_term_inside_critical_section, chk_uid0, chk_bad_args]
 
 
 def test_script_exists_and_is_executable():
@@ -608,7 +617,10 @@ def _absent_expr():
 
 PLACEHOLDER = "NOT_ENROLLED_EDIT_ME"
 INSTANCES = ("web-1:9100", "192.0.2.10:9100", "host.example:9100", "NONE", "", ":9100", "localhost:9100")
-ENTRY_RE = r"[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{2,5}"
+# One entry: a literal name with a port. A dot is only allowed as the two-backslash form `\\.` that the
+# YAML text carries (single-quoted YAML keeps both backslashes; the PromQL string then reads `\\` as
+# one backslash, so the regex has `\.`, a literal dot). A bare dot is a regex wildcard: refused.
+ENTRY_RE = r"[A-Za-z0-9](?:[A-Za-z0-9-]|\\\\\.)*:[0-9]{2,5}"
 
 
 def selector_regex(expr):
@@ -620,19 +632,14 @@ def selector_regex(expr):
     return sel.group(1)
 
 
-def check_shipped_placeholder(expr):
-    """The SHIPPED rule carries exactly the empty placeholder: no regex metacharacter, so it can only
-    match the literal text, never an instance."""
-    rx = selector_regex(expr)
-    assert rx == PLACEHOLDER, f"shipped regex is not the placeholder: {rx!r}"
-    assert re.fullmatch(r"[A-Za-z0-9_]+", rx), "metacharacter in the placeholder"
-    for inst in INSTANCES:
-        assert not re.fullmatch(rx, inst), inst
+def promql_regex(rx):
+    """The regex Prometheus really sees: the PromQL double-quoted string turns `\\\\` into `\\`."""
+    return rx.replace("\\\\", "\\")
 
 
 def make_validator(entry=ENTRY_RE, skip_empty=False):
     """Validator for an ENROLLED regex: one host:port, or (host:port|host:port|...): every entry a
-    literal name with a port, no wildcard, no anchor, no empty alternative."""
+    literal name with a port, dots written escaped, no wildcard, no anchor, no empty alternative."""
     def validate(rx):
         inner = rx[1:-1] if rx.startswith("(") and rx.endswith(")") else rx
         assert inner, "empty regex"
@@ -640,14 +647,29 @@ def make_validator(entry=ENTRY_RE, skip_empty=False):
             if skip_empty and not e:
                 continue
             assert re.fullmatch(entry, e), f"bad entry {e!r}"
-            assert ".." not in e
         return True
     return validate
 
 
-ENROLL_OK = ["web-1:9100", "192.0.2.10:9100", "(web-1:9100|db-1:9100)", "(web-1:9100|192.0.2.10:9100|a.example:9100)"]
+def check_rule_enrollment(expr, validate=None):
+    """The rule test: the missing-file branch carries EITHER the exact shipped placeholder OR an
+    enrolled regex that the strict validator accepts; anything else fails."""
+    rx = selector_regex(expr)
+    if rx == PLACEHOLDER:
+        return "placeholder"
+    (validate or make_validator())(rx)
+    return "enrolled"
+
+
+ENROLL_OK = ["web-1:9100", r"192\\.0\\.2\\.10:9100", "(web-1:9100|db-1:9100)",
+             r"(web-1:9100|192\\.0\\.2\\.10:9100|a\\.example:9100)"]
 ENROLL_BAD = [".*", ".+", ".+:9100", "(a:9100||b:9100)", "(web-1:9100|)", "(|web-1:9100)", "web-1", "^web-1:9100",
-              "web-1:9100$", "web-.*:9100", "(web-1:9100|.*)", "web-[0-9]:9100", "NOT_ENROLLED_EDIT_M.", PLACEHOLDER, ""]
+              "web-1:9100$", "web-.*:9100", "(web-1:9100|.*)", "web-[0-9]:9100", "NOT_ENROLLED_EDIT_M.", PLACEHOLDER, "",
+              "192.0.2.10:9100", "(a.example:9100|b:9100)", r"192\.0\.2\.10:9100"]
+# names that an enrolled regex must NOT match: dots are literal, not wildcards
+LOOKALIKES = {r"192\\.0\\.2\\.10:9100": ["192x0y2z10:9100", "192.0.2.1:9100"],
+              r"a\\.example:9100": ["aXexample:9100"],
+              "(web-1:9100|db-1:9100)": ["web-2:9100", "xweb-1:9100", "web-1:9100x"]}
 
 
 def run_enroll_cases(validate):
@@ -661,45 +683,94 @@ def run_enroll_cases(validate):
         raise AssertionError(f"validator accepted {rx!r}")
 
 
-def test_shipped_rule_has_exactly_the_empty_placeholder():
-    check_shipped_placeholder(_absent_expr())
+def check_lookalikes(validate):
+    for rx, bad in LOOKALIKES.items():
+        validate(rx)
+        for name in bad:
+            if re.fullmatch(promql_regex(rx), name):
+                raise AssertionError(f"{rx!r} matches the lookalike {name!r}")
+    # the real thing still matches
+    assert re.fullmatch(promql_regex(r"192\\.0\\.2\\.10:9100"), "192.0.2.10:9100")
 
 
-def test_shipped_placeholder_check_bites():
+def test_rule_file_is_unenrolled_or_validly_enrolled():
+    check_rule_enrollment(_absent_expr())
+
+
+def test_placeholder_constant_matches_nothing():
+    # an immutable fixture: the text the repo ships before enrollment
+    assert PLACEHOLDER == "NOT_ENROLLED_EDIT_ME"
+    assert re.fullmatch(r"[A-Za-z0-9_]+", PLACEHOLDER), "metacharacter in the placeholder"
+    for inst in INSTANCES:
+        assert not re.fullmatch(PLACEHOLDER, inst), inst
+
+
+def test_rule_test_accepts_enrollment_and_rejects_everything_else():
     ex = _absent_expr()
-    for bad in (ex.replace(PLACEHOLDER, "NOT_ENROLLED_EDIT_M."), ex.replace(PLACEHOLDER, ".+:9100"),
-                ex.replace(PLACEHOLDER, "web-1:9100"), ex.replace(PLACEHOLDER, "(web-1:9100|db-1:9100)"),
-                ex.replace(PLACEHOLDER, ".*")):
+    base = selector_regex(ex)
+    for rx in ENROLL_OK:
+        assert check_rule_enrollment(ex.replace(f'up{{instance=~"{base}"}}', f'up{{instance=~"{rx}"}}')) == "enrolled"
+    for rx in ENROLL_BAD:
+        if rx == PLACEHOLDER:
+            continue
         with pytest.raises(AssertionError):
-            check_shipped_placeholder(bad)
+            check_rule_enrollment(ex.replace(f'up{{instance=~"{base}"}}', f'up{{instance=~"{rx}"}}'))
+    with pytest.raises(AssertionError):
+        check_rule_enrollment(ex.replace(f'up{{instance=~"{base}"}}', "up"))
 
 
 def test_enrolled_validator_accepts_and_rejects():
     run_enroll_cases(make_validator())
 
 
+def test_enrolled_dots_are_literal_not_wildcards():
+    check_lookalikes(make_validator())
+
+
 @pytest.mark.parametrize("name,kw", [
     ("wildcards", {"entry": r"[A-Za-z0-9.*+\[\]-]+:9100"}),
     ("anchors", {"entry": r"[\^A-Za-z0-9.-]+:9100\$?"}),
-    ("no-port", {"entry": r"[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{2,5})?"}),
+    ("no-port", {"entry": r"[A-Za-z0-9](?:[A-Za-z0-9-]|\\\\\.)*(:[0-9]{2,5})?"}),
     ("empty-alternative", {"skip_empty": True}),
+    ("bare-dot", {"entry": r"[A-Za-z0-9](?:[A-Za-z0-9.-]|\\\\\.)*:[0-9]{2,5}"}),
 ])
 def test_enrolled_validator_mutants_are_caught(name, kw):
     with pytest.raises(AssertionError):
         run_enroll_cases(make_validator(**kw))
 
 
-def test_documented_enrollment_example_passes_the_validator_inside_the_rule():
+def test_lookalike_check_bites_on_a_wildcard_dot():
+    # a validator that lets an unescaped dot through accepts a regex that matches the lookalike
+    v = make_validator(entry=r"[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{2,5}")
+    with pytest.raises(AssertionError):
+        check_lookalikes(lambda rx: v(rx if rx != r"192\\.0\\.2\\.10:9100" else "192.0.2.10:9100") or
+                         [LOOKALIKES.__setitem__("x", [])])
+    assert re.fullmatch("192.0.2.10:9100", "192x0y2z10:9100")  # why it matters
+
+
+def test_documented_enrollment_example_passes_the_rule_test_inside_the_rule():
     doc = DOC.read_text(encoding="utf-8")
     ex = re.findall(r'up\{instance=~"([^"]+)"\}', doc)
     enrolled = [x for x in ex if x != PLACEHOLDER]
     assert enrolled, "the doc has no enrollment example"
+    assert any("\\\\." in x for x in enrolled), "the doc must show an escaped-dot example"
+    base = selector_regex(_absent_expr())
     for rx in enrolled:
-        make_validator()(rx)
-        # and it still reads as the missing-file selector once put into the shipped rule
-        got = selector_regex(_absent_expr().replace(PLACEHOLDER, rx))
-        make_validator()(got)
-        assert re.fullmatch(got, "web-1:9100") and not re.fullmatch(got, "other-1:9100")
+        expr = _absent_expr().replace(f'up{{instance=~"{base}"}}', f'up{{instance=~"{rx}"}}')
+        assert check_rule_enrollment(expr) == "enrolled", rx
+        # the YAML text the doc shows, put into the real YAML file text, parses to the same regex
+        text = RULES.read_text(encoding="utf-8").replace(PLACEHOLDER, rx) if PLACEHOLDER in RULES.read_text(encoding="utf-8") else None
+        if text is not None:
+            data = yaml.safe_load(text)
+            parsed = next(d for g in data["groups"] for r in g["rules"] if r["uid"] == "update-host-textfile-absent"
+                          for d in r["data"] if d["refId"] == "A")["model"]["expr"]
+            assert selector_regex(parsed) == rx
+        check_lookalikes_for(rx)
+
+
+def check_lookalikes_for(rx):
+    for name in ("192x0y2z10:9100", "hostXexample:9100", "aXexample:9100"):
+        assert not re.fullmatch(promql_regex(rx), name), (rx, name)
 
 
 def test_docs_have_the_enrollment_step():

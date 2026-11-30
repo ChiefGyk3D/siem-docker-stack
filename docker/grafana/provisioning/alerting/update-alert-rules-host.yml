@@ -29,7 +29,7 @@
 # in the regex NOT_ENROLLED_EDIT_ME inside the expression of the rule update-host-textfile-absent. It
 # ships as that placeholder, which matches no instance, so the branch is silent until the owner
 # edits it. At each host's enrollment add its instance (as Prometheus labels it, for example
-# web-1:9100) to the regex, e.g. (web-1:9100|db-1:9100), in the same change that installs the timer.
+# web-1:9100) to the regex, e.g. (web-1:9100|db-1:9100), with every dot written as two backslashes and a dot (192\\.0\\.2\\.10:9100), in the same change that installs the timer.
 # Without a list, every healthy :9100 target that never got the timer would fire forever. The
 # stale-mtime branch needs no list: it only sees hosts that have published at least once. Anchoring is
 # automatic (PromQL regexes are fully anchored). A host whose node_exporter is down is NOT flagged
