@@ -22,13 +22,18 @@
 # PER-HOST ABSENCE (issue #277): the first two rules only see hosts that still publish. The third
 # rule, "Host update textfile stale or missing", fires per instance when the file host_update.prom is
 # older than 3 hours (time() - node_textfile_mtime_seconds, so a dead timer, a refused target or a
-# stopped collector shows), OR when node_exporter of that instance is up but has no host_update.prom
-# series at all (never installed, file deleted). The host list comes from the `up` metric on the
-# node_exporter port (instance =~ ".+:9100"), not from a job name: the scrape jobs here are the
-# per-group file_sd names, so the port is the one stable selector. A host whose node_exporter is
-# down is NOT flagged here (the infrastructure host-down rules own that, and `up == 0` would
-# otherwise double-page). An instance that never had node_exporter scraped is invisible to every
-# Prometheus rule by nature.
+# stopped collector shows), OR when node_exporter of an ENROLLED instance is up but has no
+# host_update.prom series at all (never installed, file deleted).
+#
+# ENROLLMENT (required before unpausing): the missing-file branch only looks at the instances named
+# in the regex NOT_ENROLLED_EDIT_ME inside the expression of the rule update-host-textfile-absent. It
+# ships as that placeholder, which matches no instance, so the branch is silent until the owner
+# edits it. At each host's enrollment add its instance (as Prometheus labels it, for example
+# web-1:9100) to the regex, e.g. (web-1:9100|db-1:9100), in the same change that installs the timer.
+# Without a list, every healthy :9100 target that never got the timer would fire forever. The
+# stale-mtime branch needs no list: it only sees hosts that have published at least once. Anchoring is
+# automatic (PromQL regexes are fully anchored). A host whose node_exporter is down is NOT flagged
+# here (the infrastructure host-down rules own that, and `up == 0` would otherwise double-page).
 # All rules are quiet (P2 warning, phone false), as the other pending-update health rules; repeat
 # intervals come from the notification policy.
 apiVersion: 1
@@ -111,7 +116,7 @@ groups:
           update_alert: "true"
           phone: "false"
 
-      # Per instance: file older than 3 hours, or node_exporter up with no host_update.prom series.
+      # Per instance: file older than 3 hours, or an enrolled node_exporter up with no host_update.prom series.
       # Both branches give 1 for a problem (bool), so one threshold (> 0) covers them.
       - uid: update-host-textfile-absent
         title: "Host update textfile stale or missing"
@@ -123,7 +128,7 @@ groups:
             model:
               refId: A
               datasource: {type: prometheus, uid: prometheus}
-              expr: '(max by (instance) (time() - node_textfile_mtime_seconds{file=~"(.*/)?host_update\\.prom"}) > bool 10800) or (max by (instance) (up{instance=~".+:9100"}) == bool 1 unless on (instance) node_textfile_mtime_seconds{file=~"(.*/)?host_update\\.prom"})'
+              expr: '(max by (instance) (time() - node_textfile_mtime_seconds{file=~"(.*/)?host_update\\.prom"}) > bool 10800) or (max by (instance) (up{instance=~"NOT_ENROLLED_EDIT_ME"}) == bool 1 unless on (instance) node_textfile_mtime_seconds{file=~"(.*/)?host_update\\.prom"})'
               instant: true
               range: false
           - refId: B
@@ -140,7 +145,7 @@ groups:
         isPaused: true
         annotations:
           summary: "Host {{ $labels.instance }} has published no fresh host update metrics for over 3 hours"
-          description: "The textfile host_update.prom of this node_exporter is older than 3 hours, or node_exporter is up and has no such file. Check host-update-textfile.timer and its last run (journalctl -u host-update-textfile) on the host, and that the textfile directory in the unit matches node_exporter's --collector.textfile.directory. A host whose node_exporter is down is covered by the infrastructure host-down rules."
+          description: "The textfile host_update.prom of this node_exporter is older than 3 hours, or this enrolled node_exporter is up and has no such file. Check host-update-textfile.timer and its last run (journalctl -u host-update-textfile) on the host, and that the textfile directory in the unit matches node_exporter's --collector.textfile.directory. A host whose node_exporter is down is covered by the infrastructure host-down rules."
         labels:
           severity: "warning"
           tier: "P2"

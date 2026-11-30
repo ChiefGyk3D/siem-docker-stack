@@ -9,8 +9,10 @@ script and must FAIL (AssertionError) on a one-line mutant: the revert proof is 
 """
 import os
 import re
+import signal
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -93,6 +95,8 @@ class Env:
             raise AssertionError(f"the script did not finish in {timeout}s") from exc
 
     def lines(self):
+        if not self.target.exists():
+            raise AssertionError("host_update.prom was not published")
         return set(self.target.read_text(encoding="utf-8").splitlines())
 
 
@@ -335,6 +339,73 @@ def chk_world_writable_dir(tmp, mut=()):
     must(r.returncode == 0, "a sticky shared directory must be accepted")
 
 
+def chk_dir_modes(tmp, mut=()):
+    # Rule: a directory with ANY group or world write bit is refused unless the sticky bit is set
+    # (sticky: others cannot replace a file they do not own, and the file owner is checked too).
+    for mode, ok in ((0o755, True), (0o1755, True), (0o775, False), (0o777, False), (0o770, False),
+                     (0o1775, True), (0o1777, True)):
+        (tmp / f"m{mode:o}").mkdir()
+        e = Env(tmp / f"m{mode:o}")
+        e.dir.chmod(mode)
+        r = e.run(e.build(e.metric(GOOD), mut))
+        must(r.returncode == (0 if ok else 2), f"mode {mode:o}: rc {r.returncode}")
+        must(e.target.exists() == ok, f"mode {mode:o}: file presence")
+
+
+def _start(e, script):
+    return subprocess.Popen(["/bin/bash", str(script), str(e.dir), "web-1", "critical"],
+                            env={"PATH": "/usr/bin:/bin", "HOME": str(e.work)},
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def chk_term_during_collector(tmp, mut=()):
+    e = Env(tmp)
+    pidf, ready = e.work / "pid", e.work / "ready"
+    m = e.metric(body=f'echo $$ >{pidf}\ntouch {ready}\nexec sleep 60\n'.replace("\\n", "\n"))
+    p = _start(e, e.build(m, mut))
+    try:
+        for _ in range(100):
+            if ready.exists():
+                break
+            time.sleep(0.1)
+        must(ready.exists(), "fake collector never started")
+        t0 = time.time()
+        p.send_signal(signal.SIGTERM)
+        try:
+            p.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            raise AssertionError("TERM did not end the script")
+        must(time.time() - t0 < 20, "slow")
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.communicate()
+    must(p.returncode == 1, f"rc {p.returncode}")
+    must(metric_lines(e) == {FAIL_PROM}, f"failure line not published after TERM: {e.dir.glob('*')}")
+    must(sorted(x.name for x in e.dir.iterdir()) == ["host_update.prom"], "partial or temp files left")
+    pid = int(pidf.read_text())
+    for _ in range(40):
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0]
+        except FileNotFoundError:
+            state = "gone"
+        if state in ("gone", "Z"):
+            break
+        time.sleep(0.1)
+    must(state in ("gone", "Z"), "the collector child survived")
+
+
+def chk_term_during_write(tmp, mut=()):
+    e = Env(tmp)
+    hook = ('printf \'%s\\n\' "$body" >"$tmp" || die "write failed"',
+            'kill -TERM $$; printf \'%s\\n\' "$body" >"$tmp" || die "write failed"')
+    r = e.run(e.build(e.metric(GOOD), [hook, *mut]))
+    must(r.returncode == 0, f"rc {r.returncode}")
+    must(metric_lines(e) == GOOD_PROM, "a TERM in the write phase corrupted or lost the file")
+    must(sorted(x.name for x in e.dir.iterdir()) == ["host_update.prom"], "temp left")
+
+
 def chk_uid0(tmp, mut=()):
     e = Env(tmp)
     fid = e.fake("id.sh", "echo 0\n")
@@ -367,6 +438,8 @@ def chk_bad_args(tmp, mut=()):
 
 MKTEMP = 'tmp=$(mktemp --suffix=.tmp -- "$dir/.host_update.XXXXXXXX") || die "cannot create a temp file in TEXTFILE_DIR"'
 
+SIGTRAP = "trap 'got_sig=1' HUP INT TERM # MUTATE:sigtrap"
+
 # name -> (check, one mutation, or a list of them)
 MUTANTS = {
     "name-allowlist": (chk_dropping, ("(host_update|host_reboot|host_unattended)_[a-z_]{1,64}$'", "(host_update|host_reboot|host_unattended|[a-z]+)_[a-z_]{1,64}$'")),
@@ -391,12 +464,17 @@ MUTANTS = {
     # the world-writable check also refuses a symlink (stat reports the link's own 0777), so the
     # mutant removes both: the symlink check is the one that names the reason
     "symlink-dir": (chk_symlink_dir, [('[ ! -L "$dir" ] || die "TEXTFILE_DIR is a symlink"', "true"),
-                                      ('[ $((8#$dir_mode & 8#0002)) -ne 0 ] &&', "false &&")]),
+                                      ('[ $((8#$dir_mode & 8#0022)) -ne 0 ] &&', "false &&")]),
     "symlink-file": (chk_symlink_file, ('[ ! -L "$target" ] || die "$target_name is a symlink"', "true")),
     "not-regular-file": (chk_fifo_target, ('[ -f "$target" ] || die "$target_name is not a regular file"', "true")),
     "foreign-dir": (chk_foreign_dir, ('0 | "$me") ;;', '*) ;;')),
     "foreign-file": (chk_foreign_file, ('[ "$file_owner" = "$me" ] || die "$target_name is owned by another user"', "true")),
-    "world-writable": (chk_world_writable_dir, ('[ $((8#$dir_mode & 8#0002)) -ne 0 ] &&', "false &&")),
+    "world-writable": (chk_world_writable_dir, ('[ $((8#$dir_mode & 8#0022)) -ne 0 ] &&', "false &&")),
+    "group-writable": (chk_dir_modes, ('8#0022', '8#0002')),
+    "sticky-accepts": (chk_dir_modes, ('[ $((8#$dir_mode & 8#1000)) -eq 0 ]', "true")),
+    "term-trap": (chk_term_during_collector, (SIGTRAP, "trap 'exit 1' HUP INT TERM")),
+    "term-trap-write": (chk_term_during_write, (SIGTRAP, "trap 'exit 1' HUP INT TERM")),
+    "term-kills-group": (chk_term_during_collector, [("    sig_job TERM\n", "    true\n"), ("    sig_job KILL\n", "    true\n")]),
     "uid0": (chk_uid0, ('[ "$me" -ne 0 ] || die', "true || die")),
     "dir-dotdot": (chk_bad_args, ("*/../*) die", "*/../*) true")),
     "tier-arg": (chk_bad_args, ('*) die "tier must be critical or standard" ;;', "*) true ;;")),
@@ -406,7 +484,8 @@ MUTANTS = {
 CHECKS = [chk_convert, chk_dropping, chk_never_echoed, chk_injection, chk_oversize, chk_endless_output,
           chk_too_many_lines, chk_failure_line, chk_rc0_without_success, chk_missing_metric_script,
           chk_timeout, chk_replaces_old_file, chk_atomic, chk_atomic_no_prior_file, chk_symlink_dir,
-          chk_symlink_file, chk_fifo_target, chk_foreign_dir, chk_foreign_file, chk_world_writable_dir, chk_uid0, chk_bad_args]
+          chk_symlink_file, chk_fifo_target, chk_foreign_dir, chk_foreign_file, chk_world_writable_dir, chk_dir_modes, chk_term_during_collector,
+          chk_term_during_write, chk_uid0, chk_bad_args]
 
 
 def test_script_exists_and_is_executable():
@@ -489,6 +568,44 @@ def test_rule_expressions_keep_their_meaning():
     absent = ex["update-host-textfile-absent"]
     assert "node_textfile_mtime_seconds" in absent and "host_update" in absent and "10800" in absent
     assert "up{" in absent and "unless" in absent
+
+
+def _absent_expr():
+    return next(d for d in _rules()["update-host-textfile-absent"]["data"] if d["refId"] == "A")["model"]["expr"]
+
+
+def check_enrollment(expr):
+    """The missing-file branch must be scoped to an explicit enrolled list; the shipped list is empty
+    (a placeholder that matches no instance), so no healthy :9100 target fires before enrollment."""
+    m = re.search(r'unless on \(instance\)', expr)
+    assert m, "no missing-file branch"
+    branch = expr[:m.start()]
+    sel = re.search(r'up\{instance=~"([^"]*)"\}', branch)
+    assert sel, "the up selector has no enrolled-instance regex"
+    rx = sel.group(1)
+    assert rx and not re.search(r"\.[*+]|\[|\|", rx), f"enrolled regex is not an empty placeholder: {rx!r}"
+    for inst in ("web-1:9100", "192.0.2.10:9100", "host.example:9100", "NONE", "", ":9100", "localhost:9100"):
+        assert not re.fullmatch(rx, inst), inst
+    assert "node_textfile_mtime_seconds" in expr and "10800" in expr  # the stale branch is kept
+
+
+def test_absence_rule_missing_branch_is_scoped_to_an_empty_enrolled_list():
+    check_enrollment(_absent_expr())
+
+
+def test_enrollment_check_bites():
+    for bad in (_absent_expr().replace('up{instance=~"NOT_ENROLLED_EDIT_ME"}', 'up{instance=~".+:9100"}'),
+                _absent_expr().replace("NOT_ENROLLED_EDIT_ME", "web-1:9100"),
+                _absent_expr().replace('up{instance=~"NOT_ENROLLED_EDIT_ME"}', "up")):
+        with pytest.raises(AssertionError):
+            check_enrollment(bad)
+
+
+def test_docs_have_the_enrollment_step():
+    flat = " ".join(DOC.read_text(encoding="utf-8").split())
+    assert "NOT_ENROLLED_EDIT_ME" in flat and "enroll" in flat.lower()
+    assert "NOT_ENROLLED_EDIT_ME" in RULES.read_text(encoding="utf-8")
+    assert "world-writable" in flat and "group" in flat and "SIGTERM" in flat
 
 
 def test_router_allow_list_has_the_new_title():

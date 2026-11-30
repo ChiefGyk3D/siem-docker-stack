@@ -111,7 +111,7 @@ warning before the 3-day hard failure), and "Host update check failing or stale"
 `host_update_check_success` of 0, which is what a list older than the maximum or a missing stamp
 look like (the failing run prints no age). The third rule, "Host update textfile stale or missing"
 (issue #277), fires per node_exporter instance when `host_update.prom` is older than 3 hours
-(`time() - node_textfile_mtime_seconds`) or when node_exporter is up and has no such file at all.
+(`time() - node_textfile_mtime_seconds`) or, for an enrolled instance (see Enrollment below), when node_exporter is up and has no such file at all.
 All three are P2, phone off.
 
 **Limit.** The first two rules group by host, so they see only hosts that still publish: a host that
@@ -291,9 +291,15 @@ the same directory, mode 0644, rename).
   alert fires instead of an old file looking healthy. The unit then exits 1 (visible in
   `systemctl status`). `host_update_textfile_written_timestamp_seconds` is in every file.
 - **Refuses** (exit 2, nothing written): uid 0; a textfile directory that is not an absolute plain path,
-  is a symlink, is owned by anyone but root or the running user, or is world-writable without the sticky
-  bit; an existing `host_update.prom` that is a symlink, not a regular file or owned by someone else.
+  is a symlink, is owned by anyone but root or the running user, or has any group or world write bit
+  (world-writable, group-writable) without the sticky bit (a sticky directory is accepted, because the
+  sticky bit stops others replacing a file they do not own, and the file owner is checked too); an existing `host_update.prom` that is a symlink, not a regular file or owned by someone else.
   A leftover `.host_update.*.tmp` from a killed run is ignored by node_exporter and removed by the next run.
+- **Signals.** SIGHUP, SIGINT or SIGTERM (for example `systemctl stop`) during the collector run stops
+  and reaps the whole collector (TERM, KILL after 5 s) and publishes the failure line (exit 1). A signal
+  during the write phase is deferred, so the rename completes and the file is whole. SIGKILL cannot be
+  handled: nothing is published (at most a `.tmp` file is left, never a partial `host_update.prom`), and
+  the absence rule fires once the old file is 3 hours old.
 
 The textfile directory differs per host and is a required argument: for example
 `/var/lib/prometheus/node-exporter` for the Debian-family package, `/var/lib/node_exporter/textfile_collector`
@@ -323,6 +329,13 @@ systemctl start host-update-textfile.service          # one manual run first
 systemctl status host-update-textfile.service --no-pager
 systemctl enable --now host-update-textfile.timer
 ```
+
+**Enrollment (before unpausing the rules).** The missing-file branch of the absence rule only watches
+instances listed in its regex. In `update-alert-rules-host.yml` the expression of
+`update-host-textfile-absent` ships with the placeholder `NOT_ENROLLED_EDIT_ME`, which matches no
+instance, so nothing fires for hosts that have no timer yet. When you install a host, add its instance
+as Prometheus labels it to that regex in the same change, for example `up{instance=~"(web-1:9100|db-1:9100)"}`,
+then redeploy the rule file. Unpause only after every installed host is in the list.
 
 Check: `curl -s http://localhost:9100/metrics | grep -E '^host_update_check_success|^node_textfile_mtime_seconds'`
 shows the series, and `node_textfile_scrape_error` is 0. `install -d -m 1755` on an existing directory

@@ -25,12 +25,18 @@
 # the other lines), so the alert fires instead of a stale file looking healthy. Exit 0: a healthy
 # file was published. Exit 1: the failure line was published. Exit 2: refused (nothing written).
 #
+# Signals: HUP, INT and TERM during the collector run stop and reap the whole collector process
+# group (TERM, then KILL after 5 s) and the failure line is published (exit 1). A signal during the
+# write phase is deferred: the rename completes, so the file is whole. SIGKILL cannot be handled: it
+# leaves at most a .host_update.*.tmp file (never a partial host_update.prom) and publishes nothing,
+# so the absence rule fires.
+#
 # The file is written to a temp file in the same directory (.host_update.XXXXXXXX.tmp, mode 0644)
 # and renamed onto host_update.prom, so node_exporter never reads a partial file. A kill leaves at
 # most a *.tmp file, which node_exporter ignores and the next run removes.
 #
 # Refuses: uid 0; a TEXTFILE_DIR that is not absolute, has a ".." part, is a symlink, is owned by
-# someone other than root or the running user, or is world-writable without the sticky bit; an
+# someone other than root or the running user, or is group- or world-writable without the sticky bit; an
 # existing host_update.prom that is a symlink, not a regular file, or owned by someone else.
 # Install it with a root-owned sticky directory and an ACL for the collector user, so that user can
 # replace only its own file (docs/host-update-collector.md, section "Delivery").
@@ -56,7 +62,8 @@ max_lines=400
 target_name=host_update.prom
 
 tmp=""
-trap 'if [ -n "$tmp" ]; then rm -f -- "$tmp"; fi' EXIT
+cap=""
+trap 'if [ -n "$tmp" ]; then rm -f -- "$tmp"; fi; if [ -n "$cap" ]; then rm -f -- "$cap"; fi' EXIT
 trap 'exit 1' HUP INT TERM
 
 die() {
@@ -106,8 +113,8 @@ esac
 dir_mode=$("$stat_bin" -c '%a' -- "$dir" 2>/dev/null) || die "cannot stat TEXTFILE_DIR"
 mode_re='^[0-7]{3,4}$'
 [[ $dir_mode =~ $mode_re ]] || die "unexpected mode of TEXTFILE_DIR"
-if [ $((8#$dir_mode & 8#0002)) -ne 0 ] && [ $((8#$dir_mode & 8#1000)) -eq 0 ]; then
-    die "TEXTFILE_DIR is world-writable without the sticky bit"
+if [ $((8#$dir_mode & 8#0022)) -ne 0 ] && [ $((8#$dir_mode & 8#1000)) -eq 0 ]; then
+    die "TEXTFILE_DIR is group- or world-writable without the sticky bit"
 fi
 
 target="$dir/$target_name"
@@ -129,12 +136,47 @@ done
 envargs=(PATH=/usr/bin:/bin LC_ALL=C "HOME=${HOME-}")
 if [ -n "${STATE_DIRECTORY-}" ]; then envargs+=("STATE_DIRECTORY=$STATE_DIRECTORY"); fi
 if [ -n "${XDG_STATE_HOME-}" ]; then envargs+=("XDG_STATE_HOME=$XDG_STATE_HOME"); fi
-rc=0
-out=$(
+cap=$(mktemp --suffix=.tmp -- "$dir/.host_update.XXXXXXXX") || die "cannot create a temp file in TEXTFILE_DIR"
+got_sig=0
+trap 'got_sig=1' HUP INT TERM # MUTATE:sigtrap
+# The collector pipeline runs as a background job in its own process group (set -m), so that a
+# HUP, INT or TERM can stop all of it and the script still publishes the failure line. The trap only
+# records the signal; `wait` returns at once when it arrives.
+set -m
+(
     set -o pipefail
     env -i "${envargs[@]}" "$timeout_bin" --kill-after=10s "${run_timeout}s" "$metric_script" "$tier" "$label" \
         2>/dev/null </dev/null | head -c "$((max_bytes + 1))" | tr -d '\0'
-) || rc=$?
+) >"$cap" &
+child=$!
+set +m
+rc=0
+tpid=""
+wait "$child" || rc=$?
+# timeout(1) moves itself into its own process group, so stopping the job takes two groups: the
+# job's (head, tr) and timeout's (timeout and the collector below it).
+sig_job() {
+    kill -"$1" -- "-$child" 2>/dev/null
+    if [ -n "$tpid" ]; then kill -"$1" -- "-$tpid" 2>/dev/null; fi
+}
+job_alive() {
+    kill -0 -- "-$child" 2>/dev/null && return 0
+    [ -n "$tpid" ] && kill -0 -- "-$tpid" 2>/dev/null
+}
+if [ "$got_sig" -ne 0 ]; then
+    tpid=$(/usr/bin/pgrep -P "$child" -x timeout 2>/dev/null | head -n 1)
+    sig_job TERM
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        job_alive || break
+        sleep 0.5
+    done
+    sig_job KILL
+    wait "$child" 2>/dev/null
+    rc=143
+fi
+out=$(<"$cap")
+rm -f -- "$cap"
+cap=""
 
 # ---------------------------------------------------------------- strict conversion
 declare -A seen=()
