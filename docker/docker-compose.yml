@@ -495,6 +495,9 @@ services:
     profiles: ["node-exporter"]
     command:
       - '--path.rootfs=/host'
+      # The textfile collector (host update metrics, issue #219) reads the host's directory through the
+      # read-only root mount above; --path.rootfs does not prefix this path, so /host is written out.
+      - '--collector.textfile.directory=/host/var/lib/node_exporter/textfile_collector'
     read_only: true
     cap_drop:
       - ALL

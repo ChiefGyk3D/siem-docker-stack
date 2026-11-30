@@ -56,6 +56,7 @@ class Env:
     def __init__(self, tmp_path):
         self.tmp = tmp_path
         self.dir = tmp_path / "textfile"
+        tmp_path.mkdir(parents=True, exist_ok=True)
         self.dir.mkdir(mode=0o755)
         self.target = self.dir / "host_update.prom"
         self.work = tmp_path / "work"
@@ -191,6 +192,50 @@ def chk_injection(tmp, mut=()):
     must("evil" not in text and "\nup " not in text and "# HELP" not in text, f"injected text: {text!r}")
     must('host_update_w{host="web-1",tier="critical"} 1' in e.lines(), "a valid line was lost")
     must('host_update_z{' not in text, "line with a carriage return was kept")
+
+
+def chk_nul_bytes(tmp, mut=()):
+    # a NUL must never turn an invalid line into a valid one, nor shrink oversize output
+    ok = GOOD.encode() + b"\n"
+    bad_value = GOOD.replace("host_update_check_success,host=web-1,tier=critical value=1i",
+                             "host_update_check_success,host=web-1,tier=critical value=1\0i").encode() + b"\n"
+    e = Env(tmp / "value")
+    e.dir.parent.mkdir(exist_ok=True)
+    r = e.run(e.build(e.metric(bad_value), mut))
+    must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, "a NUL inside a value did not fail closed")
+    # a NUL inside a tag: the line must be dropped, not repaired
+    e = Env(tmp / "tag")
+    e.dir.parent.mkdir(exist_ok=True)
+    data = b"host_update_pending,host=web\0-1,tier=critical,kind=package,security=false value=7i\n" + ok
+    r = e.run(e.build(e.metric(data), mut))
+    must(r.returncode == 0 and 'host_update_pending{host="web-1",tier="critical",kind="package",security="false"} 7' not in e.lines(),
+         "a NUL inside a tag was repaired into a valid line")
+    must("host_update_textfile_dropped_lines 1" in e.lines(), "the NUL line was not counted as dropped")
+    # oversize padded with NULs: the byte cap counts the raw bytes
+    e = Env(tmp / "pad")
+    e.dir.parent.mkdir(exist_ok=True)
+    r = e.run(e.build(e.metric(ok + b"\0" * (4194305 - len(ok))), mut))
+    must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, "NUL padding shrank the oversize output")
+
+
+def chk_check_success_canonical(tmp, mut=()):
+    base = GOOD.rsplit("\n", 1)[0] + "\n"  # everything except the canonical success line
+    canon = "host_update_check_success,host=web-1,tier=critical value=1i\n"
+    kind = "host_update_check_success,host=web-1,tier=critical,kind=package value=1i\n"
+    sec = "host_update_check_success,host=web-1,tier=critical,security=false value=1i\n"
+    for name, data, rc, dropped in (("kind-only", base + kind, 1, None), ("sec-only", base + sec, 1, None),
+                                    ("extra-and-canonical", base + kind + sec + canon, 0, 2),
+                                    ("duplicate", base + canon + canon, 0, 1),
+                                    ("canonical", base + canon, 0, 0)):
+        e = Env(tmp / name)
+        e.dir.parent.mkdir(exist_ok=True)
+        r = e.run(e.build(e.metric(data), mut))
+        must(r.returncode == rc, f"{name}: rc {r.returncode}")
+        if rc:
+            must(metric_lines(e) == {FAIL_PROM}, f"{name}: a non-canonical success series passed")
+        else:
+            must(metric_lines(e) == GOOD_PROM, f"{name}: {metric_lines(e)}")
+            must(f"host_update_textfile_dropped_lines {dropped}" in e.lines(), f"{name}: dropped count")
 
 
 def chk_oversize(tmp, mut=()):
@@ -487,6 +532,8 @@ MUTANTS = {
     "duplicate": (chk_dropping, ('[ -z "${seen[$key]+x}" ] || return 1', "true")),
     "empty-tag": (chk_dropping, ("*, | *,,*) return 1 ;;", "*, | *,,*) ;;")),
     "never-echoed": (chk_never_echoed, ("dropped=$((dropped + 1))", 'dropped=$((dropped + 1)); echo "dropped: $line" >&2')),
+    "nul-deleted": (chk_nul_bytes, ("| tr '\\0' '\\001'", "| tr -d '\\0'")),
+    "success-canonical": (chk_check_success_canonical, ("then return 1; fi # MUTATE:canonical-success", "then :; fi")),
     "size-cap": (chk_oversize, ('[ "${#out}" -gt "$max_bytes" ]', "false")),
     "line-cap": (chk_too_many_lines, ('[ "$overflow" -ne 0 ]', "false")),
     "failure-line": (chk_failure_line, ("# MUTATE:failure-line", ";kept=()")),
@@ -522,7 +569,7 @@ MUTANTS = {
     "abs-path": (chk_bad_args, ("[[ $dir =~ $dir_re ]] || die", "true || die")),
 }
 
-CHECKS = [chk_convert, chk_dropping, chk_never_echoed, chk_injection, chk_oversize, chk_endless_output,
+CHECKS = [chk_convert, chk_dropping, chk_never_echoed, chk_injection, chk_oversize, chk_nul_bytes, chk_check_success_canonical, chk_endless_output,
           chk_too_many_lines, chk_failure_line, chk_rc0_without_success, chk_missing_metric_script,
           chk_timeout, chk_replaces_old_file, chk_atomic, chk_atomic_no_prior_file, chk_symlink_dir,
           chk_symlink_file, chk_fifo_target, chk_foreign_dir, chk_foreign_file, chk_world_writable_dir, chk_dir_modes, chk_term_during_collector,
@@ -581,7 +628,10 @@ def check_rule_file(rules):
         assert "influx" not in str(r["data"]).lower(), uid
         assert r["labels"] == {"severity": "warning", "tier": "P2", "source": "host", "alert_group": "updates",
                                "update_alert": "true", "phone": "false"}, uid
-        assert r["noDataState"] == "Alerting" and r["execErrState"] == "Alerting", uid
+        assert r["execErrState"] == "Alerting", uid
+        # the absence rule is the only one that must stay quiet on an empty result (see its comment)
+        want = "OK" if uid == "update-host-textfile-absent" else "Alerting"
+        assert r["noDataState"] == want, uid
 
 
 def test_rule_file_all_paused_prometheus_uid():
@@ -591,7 +641,9 @@ def test_rule_file_all_paused_prometheus_uid():
 def test_rule_file_check_bites():
     for mutate in (lambda r: r["update-host-lists-stale"].__setitem__("isPaused", False),
                    lambda r: r["update-host-check-failing"]["data"][0].__setitem__("datasourceUid", "influxdb-twingate"),
-                   lambda r: r["update-host-textfile-absent"]["labels"].__setitem__("phone", "true")):
+                   lambda r: r["update-host-textfile-absent"]["labels"].__setitem__("phone", "true"),
+                   lambda r: r["update-host-textfile-absent"].__setitem__("noDataState", "Alerting"),
+                   lambda r: r["update-host-check-failing"].__setitem__("noDataState", "OK")):
         rules = _rules()
         mutate(rules)
         with pytest.raises(AssertionError):
@@ -802,6 +854,42 @@ def test_units_are_sandboxed_hourly_and_scoped():
     assert "WantedBy=timers.target" in tim
     # only ONE ReadWritePaths entry: the textfile dir
     assert len(re.findall(r"^ReadWritePaths=", svc, re.M)) == 1
+
+
+def _install_section():
+    text = DOC.read_text(encoding="utf-8")
+    a = text.index("### Install (idempotent")
+    b = text.index("## What was verified")
+    return text[a:b]
+
+
+def check_install_has_node_exporter_step(sec):
+    # the textfile collector is NOT enabled by default: each host needs the flag before the timer
+    assert "--collector.textfile.directory" in sec
+    assert "/etc/default/prometheus-node-exporter" in sec and "ARGS" in sec        # Debian package layout
+    assert "systemctl cat" in sec and "ExecStart=\n" in sec                         # hand-installed binary: drop-in
+    assert "systemctl edit" in sec or "/etc/systemd/system/node_exporter.service.d" in sec
+    assert "restart" in sec and "node_textfile_mtime_seconds" in sec               # restart and the check
+    assert "Rollback" in sec and "drop-in" in sec.split("Rollback", 1)[1]
+    assert sec.index("--collector.textfile.directory") < sec.index("systemctl enable --now host-update-textfile.timer")
+
+
+def test_install_section_has_the_node_exporter_flag_step():
+    check_install_has_node_exporter_step(_install_section())
+
+
+def test_node_exporter_step_check_bites():
+    sec = _install_section()
+    for bad in (sec.replace("--collector.textfile.directory", "--x"), sec.replace("systemctl cat", "systemctl status"),
+                sec.replace("node_textfile_mtime_seconds", "up"), sec.replace("/etc/default/prometheus-node-exporter", "/etc/x")):
+        with pytest.raises(AssertionError):
+            check_install_has_node_exporter_step(bad)
+
+
+def test_shipped_compose_node_exporter_reads_the_host_textfile_dir():
+    svc = yaml.safe_load((REPO_ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8"))["services"]["node-exporter"]
+    assert "--collector.textfile.directory=/host/var/lib/node_exporter/textfile_collector" in svc["command"]
+    assert "/:/host:ro,rslave" in svc["volumes"]  # the one read-only root mount already carries the directory
 
 
 def test_doc_describes_delivery_not_undecided():

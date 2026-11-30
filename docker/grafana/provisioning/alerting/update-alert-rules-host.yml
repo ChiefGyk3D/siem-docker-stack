@@ -139,7 +139,13 @@ groups:
             datasourceUid: __expr__
             relativeTimeRange: {from: 0, to: 0}
             model: {refId: C, type: threshold, expression: B, conditions: [{evaluator: {type: gt, params: [0]}}]}
-        noDataState: Alerting
+        # noDataState OK, unlike the two rules above: with the shipped placeholder (nothing enrolled), or
+        # when nothing is stale, the expression returns an EMPTY result, and Alerting would make Grafana
+        # raise a no-data alert for that normal state. Once hosts are enrolled, a missing host_update.prom
+        # is a real series (the second branch gives 1), so the missing-file case still fires. A node_exporter
+        # that has vanished from Prometheus altogether is NOT covered here: the infrastructure up rules
+        # cover it. A failing query still alerts (execErrState).
+        noDataState: OK
         execErrState: Alerting
         for: 15m
         isPaused: true

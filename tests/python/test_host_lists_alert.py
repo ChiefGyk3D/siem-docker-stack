@@ -41,8 +41,9 @@ def test_exactly_the_three_host_rules_and_all_paused():
     for uid, r in rules.items():
         assert r["isPaused"] is True, uid
         assert r["execErrState"] == "Alerting", uid
-        # missing data must never read as a healthy host
-        assert r["noDataState"] == "Alerting", uid
+        # missing data must never read as a healthy host, except the enrolled-list absence rule: its
+        # empty result means nothing is enrolled or nothing is stale (T4, Copilot review of PR 285)
+        assert r["noDataState"] == ("OK" if uid == ABSENT else "Alerting"), uid
         assert r["labels"]["source"] == "host" and r["labels"]["update_alert"] == "true", uid
         assert r["labels"]["alert_group"] == "updates", uid
         assert (r["labels"]["severity"], r["labels"]["tier"], r["labels"]["phone"]) == ("warning", "P2", "false"), uid

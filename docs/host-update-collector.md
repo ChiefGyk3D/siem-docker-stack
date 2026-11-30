@@ -117,7 +117,13 @@ All three are P2, phone off.
 **Limit.** The first two rules group by host, so they see only hosts that still publish: a host that
 stops publishing drops out of their query and is not detected by them. The absence rule closes that
 gap per instance. It does not flag a host whose node_exporter is down (the infrastructure host-down
-rules do), and a host that never had node_exporter scraped is invisible to every Prometheus rule.
+rules do), and a host that never had node_exporter scraped is invisible to every Prometheus rule. The absence
+rule has `noDataState: OK` (the other two keep `Alerting`): with nothing enrolled, or nothing stale, its
+expression is empty, and an alert for that normal state would contradict the enrollment text. A
+node_exporter that has vanished from Prometheus altogether is therefore covered by the existing
+node_exporter `up` (infrastructure) rules, not by this one. The other two rules keep `Alerting` on no
+data on purpose: no host publishing at all is the failure they exist to catch (they are paused, so the
+unenrolled state does not page).
 
 To deploy the rules, stage `update-alert-rules-host.yml` with the other alerting files;
 `grafana-deploy.py` has it in `OPTIONAL_FILES` (deployed when staged, skipped when absent).
@@ -277,7 +283,7 @@ write cannot pile up runs:
 
 Owner decision 2026-11-30: no ssh and no new push channel. The metrics reach the SIEM through the
 Prometheus that already scrapes node_exporter (port 9100) on every box, using node_exporter's textfile
-collector. `scripts/host-update-textfile.sh TEXTFILE_DIR LABEL TIER` runs the collector above (this
+collector, which each host must enable first (see "node_exporter step" below). `scripts/host-update-textfile.sh TEXTFILE_DIR LABEL TIER` runs the collector above (this
 script is not changed) with a 300 s timeout, reads at most 4 MiB of its output, converts it with a strict
 parser to Prometheus text format and publishes `TEXTFILE_DIR/host_update.prom` atomically (temp file in
 the same directory, mode 0644, rename).
@@ -285,7 +291,10 @@ the same directory, mode 0644, rename).
 - **Strict conversion.** Only measurements starting `host_update_`, `host_reboot_` or `host_unattended_`;
   only the tags `host` (this label), `tier` (this tier), `kind` (`package`) and `security`
   (`true`/`false`); only `value=<digits>i`. Anything else, duplicates included, is dropped and counted in
-  `host_update_textfile_dropped_lines`; a dropped line is never printed or logged.
+  `host_update_textfile_dropped_lines`; a dropped line is never printed or logged. A NUL byte is never
+  deleted: it becomes an invalid byte, so the line is dropped and the 4 MiB cap counts the original
+  length. `host_update_check_success` must be the canonical series (tags `host` and `tier` only, value 1);
+  a copy with `kind` or `security` is dropped and cannot satisfy the success check.
 - **Always publishes.** When the collector fails, times out, prints too much or does not report
   `host_update_check_success 1`, the file holds only `host_update_check_success{host,tier} 0`, so the
   alert fires instead of an old file looking healthy. The unit then exits 1 (visible in
@@ -324,7 +333,49 @@ id -u siem-hostupdate >/dev/null 2>&1 || useradd --system --no-create-home --she
 install -d -o root -g root -m 1755 "$TEXTDIR"
 setfacl -m u:siem-hostupdate:rwx "$TEXTDIR"
 
-# 3. units (the unit has the Debian directory, web-1 and critical; sed the three values)
+```
+
+**node_exporter step (before the timer).** The textfile collector is NOT on by default:
+node_exporter reports `node_textfile_scrape_error` even when no directory is set, so that series
+proves nothing. Measured 2026-11-30: the SIEM host runs a hand-installed node_exporter service with no
+`--collector.textfile.directory` flag and neither directory exists; only the Pi (Debian package layout,
+`/var/lib/prometheus/node-exporter`) and the Monero box (`/var/lib/node_exporter/textfile_collector`)
+publish textfile metrics. So every host needs this step, with the same `$TEXTDIR` as above. Pick the
+layout that matches the host.
+
+Debian package (the flag goes in `ARGS`; keep any flags already there):
+
+```sh
+grep -q -- '--collector.textfile.directory' /etc/default/prometheus-node-exporter ||
+  sed -i "s|^ARGS=\"|ARGS=\"--collector.textfile.directory=$TEXTDIR |" /etc/default/prometheus-node-exporter
+grep '^ARGS' /etc/default/prometheus-node-exporter     # check the line, then:
+systemctl restart prometheus-node-exporter
+```
+
+Hand-installed binary (a systemd drop-in). Do not retype the command line: copy the current
+`ExecStart` from `systemctl cat node_exporter` (use the unit's real name), then run
+`systemctl edit node_exporter` (it writes `/etc/systemd/system/node_exporter.service.d/override.conf`)
+and put in the drop-in an empty `ExecStart=` line first, which clears the original, then the full
+original command plus the flag:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/node_exporter <the flags copied from systemctl cat> --collector.textfile.directory=/var/lib/node_exporter/textfile_collector
+```
+
+then `systemctl restart node_exporter`. The compose service `node-exporter` in `docker/docker-compose.yml`
+(profile `node-exporter`; this repo ships it) already carries the flag, pointing at
+`/host/var/lib/node_exporter/textfile_collector` through its read-only root mount, so its host needs
+that directory and no extra mount. A node_exporter in any other container needs the flag and a bind
+mount of `$TEXTDIR`.
+
+Check that node_exporter now reads the directory (after the first run of the unit below):
+`curl -s http://127.0.0.1:9100/metrics | grep node_textfile_mtime_seconds` must show
+`host_update.prom`.
+
+```sh
+# 4. units (the unit has the Debian directory, web-1 and critical; sed the three values)
 sed -e "s#/var/lib/prometheus/node-exporter#$TEXTDIR#g" -e "s#web-1 critical#$LABEL $TIER#" \
   /opt/siem/docs/systemd/host-update-textfile.service > /etc/systemd/system/host-update-textfile.service
 install -m 0644 /opt/siem/docs/systemd/host-update-textfile.timer /etc/systemd/system/host-update-textfile.timer
@@ -371,6 +422,12 @@ setfacl -x u:siem-hostupdate "$TEXTDIR"
 userdel siem-hostupdate
 rm -rf /var/lib/host-update-metric        # the first-seen state (systemd StateDirectory)
 ```
+
+Rollback of the node_exporter step: for the hand-installed binary remove the drop-in
+(`rm -f /etc/systemd/system/node_exporter.service.d/override.conf`, then `systemctl daemon-reload`); for the
+Debian package remove the flag from `ARGS` in `/etc/default/prometheus-node-exporter`; then restart
+node_exporter. Leave the flag in place if another textfile writer on the host (the Pi's `apt.prom`, the
+Monero box's `monerod.prom`) still needs it.
 
 The sections "Install" above (the older pipe-to-a-delivery-command example) and this one are
 alternatives: use this one for the SIEM; the older example stays for ad hoc runs.

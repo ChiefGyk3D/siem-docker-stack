@@ -144,12 +144,14 @@ got_sig=0
 trap 'got_sig=1' HUP INT TERM # MUTATE:sigtrap
 # The collector pipeline runs as a background job in its own process group (set -m), so that a
 # HUP, INT or TERM can stop all of it and the script still publishes the failure line. The trap only
-# records the signal; `wait` returns at once when it arrives.
+# records the signal; `wait` returns at once when it arrives. Each NUL byte of the output becomes the
+# byte 0x01 (never deleted): the strict parser then rejects the line it sits in, and the byte cap
+# counts the original length.
 set -m
 (
     set -o pipefail
     env -i "${envargs[@]}" "$timeout_bin" --kill-after=10s "${run_timeout}s" "$metric_script" "$tier" "$label" \
-        2>/dev/null </dev/null | head -c "$((max_bytes + 1))" | tr -d '\0'
+        2>/dev/null </dev/null | head -c "$((max_bytes + 1))" | tr '\0' '\001'
 ) >"$cap" &
 child=$!
 set +m
@@ -237,6 +239,9 @@ convert_line() {
         esac
     done
     [ -n "$h" ] && [ -n "$ti" ] || return 1
+    # The success series is canonical: exactly host and tier. A copy with kind or security is invalid
+    # input (dropped and counted), so it can never satisfy the fail-closed check below.
+    if [ "$conv_name" = host_update_check_success ] && { [ -n "$kind" ] || [ -n "$sec" ]; }; then return 1; fi # MUTATE:canonical-success
     labels="host=\"$h\",tier=\"$ti\""
     if [ -n "$kind" ]; then labels="$labels,kind=\"$kind\""; fi
     if [ -n "$sec" ]; then labels="$labels,security=\"$sec\""; fi
