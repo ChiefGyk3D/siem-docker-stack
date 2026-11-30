@@ -401,9 +401,37 @@ def chk_term_during_write(tmp, mut=()):
     hook = ('printf \'%s\\n\' "$body" >"$tmp" || die "write failed"',
             'kill -TERM $$; printf \'%s\\n\' "$body" >"$tmp" || die "write failed"')
     r = e.run(e.build(e.metric(GOOD), [hook, *mut]))
-    must(r.returncode == 0, f"rc {r.returncode}")
-    must(metric_lines(e) == GOOD_PROM, "a TERM in the write phase corrupted or lost the file")
+    must(r.returncode == 1, f"rc {r.returncode}")
+    must(metric_lines(e) == {FAIL_PROM}, "a TERM before the rename must publish the failure line, whole")
     must(sorted(x.name for x in e.dir.iterdir()) == ["host_update.prom"], "temp left")
+
+
+def _inject(tmp, anchor, where, mut):
+    """Run with `kill -TERM $$` injected before/after the unique line `anchor` of the script."""
+    e = Env(tmp)
+    new = f"kill -TERM $$\n{anchor}" if where == "before" else f"{anchor}\nkill -TERM $$"
+    r = e.run(e.build(e.metric(GOOD), [(anchor, new), *mut]))
+    return e, r
+
+
+def chk_term_after_cleanup(tmp, mut=()):
+    # (a) just after the collector cleanup block, while the output is parsed
+    e, r = _inject(tmp, 'out=$(<"$cap")', "before", mut)
+    must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, f"rc {r.returncode}, lines {e.lines()}")
+
+
+def chk_term_before_rename(tmp, mut=()):
+    # (b) immediately before the pre-rename check
+    e, r = _inject(tmp, "# A HUP, INT or TERM that arrived since the collector run (parsing, sorting, writing) is honored", "before", mut)
+    must(r.returncode == 1 and metric_lines(e) == {FAIL_PROM}, f"rc {r.returncode}, lines {e.lines()}")
+    must(sorted(x.name for x in e.dir.iterdir()) == ["host_update.prom"], "temp left")
+
+
+def chk_term_after_rename(tmp, mut=()):
+    # (c) after the rename: the file is whole and untouched, the run still exits 1
+    e, r = _inject(tmp, "# After the rename the file is whole and is not touched again; a signal that arrived since the last", "before", mut)
+    must(r.returncode == 1, f"rc {r.returncode}")
+    must(metric_lines(e) == GOOD_PROM, "a TERM after the rename must not touch the published file")
 
 
 def chk_uid0(tmp, mut=()):
@@ -474,6 +502,10 @@ MUTANTS = {
     "sticky-accepts": (chk_dir_modes, ('[ $((8#$dir_mode & 8#1000)) -eq 0 ]', "true")),
     "term-trap": (chk_term_during_collector, (SIGTRAP, "trap 'exit 1' HUP INT TERM")),
     "term-trap-write": (chk_term_during_write, (SIGTRAP, "trap 'exit 1' HUP INT TERM")),
+    "term-after-cleanup": (chk_term_after_cleanup, ('if [ "$got_sig" -ne 0 ] && [ "$failed" -eq 0 ]; then # MUTATE:pre-rename', "if false; then")),
+    "term-before-rename": (chk_term_before_rename, ('if [ "$got_sig" -ne 0 ] && [ "$failed" -eq 0 ]; then # MUTATE:pre-rename', "if false; then")),
+    "term-write-phase": (chk_term_during_write, ('if [ "$got_sig" -ne 0 ] && [ "$failed" -eq 0 ]; then # MUTATE:pre-rename', "if false; then")),
+    "term-after-rename": (chk_term_after_rename, ('if [ "$got_sig" -ne 0 ]; then failed=1; fi # MUTATE:post-rename', "true")),
     "term-kills-group": (chk_term_during_collector, [("    sig_job TERM\n", "    true\n"), ("    sig_job KILL\n", "    true\n")]),
     "uid0": (chk_uid0, ('[ "$me" -ne 0 ] || die', "true || die")),
     "dir-dotdot": (chk_bad_args, ("*/../*) die", "*/../*) true")),
@@ -485,7 +517,7 @@ CHECKS = [chk_convert, chk_dropping, chk_never_echoed, chk_injection, chk_oversi
           chk_too_many_lines, chk_failure_line, chk_rc0_without_success, chk_missing_metric_script,
           chk_timeout, chk_replaces_old_file, chk_atomic, chk_atomic_no_prior_file, chk_symlink_dir,
           chk_symlink_file, chk_fifo_target, chk_foreign_dir, chk_foreign_file, chk_world_writable_dir, chk_dir_modes, chk_term_during_collector,
-          chk_term_during_write, chk_uid0, chk_bad_args]
+          chk_term_during_write, chk_term_after_cleanup, chk_term_before_rename, chk_term_after_rename, chk_uid0, chk_bad_args]
 
 
 def test_script_exists_and_is_executable():
@@ -574,31 +606,100 @@ def _absent_expr():
     return next(d for d in _rules()["update-host-textfile-absent"]["data"] if d["refId"] == "A")["model"]["expr"]
 
 
-def check_enrollment(expr):
-    """The missing-file branch must be scoped to an explicit enrolled list; the shipped list is empty
-    (a placeholder that matches no instance), so no healthy :9100 target fires before enrollment."""
+PLACEHOLDER = "NOT_ENROLLED_EDIT_ME"
+INSTANCES = ("web-1:9100", "192.0.2.10:9100", "host.example:9100", "NONE", "", ":9100", "localhost:9100")
+ENTRY_RE = r"[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{2,5}"
+
+
+def selector_regex(expr):
     m = re.search(r'unless on \(instance\)', expr)
     assert m, "no missing-file branch"
-    branch = expr[:m.start()]
-    sel = re.search(r'up\{instance=~"([^"]*)"\}', branch)
+    sel = re.search(r'up\{instance=~"([^"]*)"\}', expr[:m.start()])
     assert sel, "the up selector has no enrolled-instance regex"
-    rx = sel.group(1)
-    assert rx and not re.search(r"\.[*+]|\[|\|", rx), f"enrolled regex is not an empty placeholder: {rx!r}"
-    for inst in ("web-1:9100", "192.0.2.10:9100", "host.example:9100", "NONE", "", ":9100", "localhost:9100"):
-        assert not re.fullmatch(rx, inst), inst
     assert "node_textfile_mtime_seconds" in expr and "10800" in expr  # the stale branch is kept
+    return sel.group(1)
 
 
-def test_absence_rule_missing_branch_is_scoped_to_an_empty_enrolled_list():
-    check_enrollment(_absent_expr())
+def check_shipped_placeholder(expr):
+    """The SHIPPED rule carries exactly the empty placeholder: no regex metacharacter, so it can only
+    match the literal text, never an instance."""
+    rx = selector_regex(expr)
+    assert rx == PLACEHOLDER, f"shipped regex is not the placeholder: {rx!r}"
+    assert re.fullmatch(r"[A-Za-z0-9_]+", rx), "metacharacter in the placeholder"
+    for inst in INSTANCES:
+        assert not re.fullmatch(rx, inst), inst
 
 
-def test_enrollment_check_bites():
-    for bad in (_absent_expr().replace('up{instance=~"NOT_ENROLLED_EDIT_ME"}', 'up{instance=~".+:9100"}'),
-                _absent_expr().replace("NOT_ENROLLED_EDIT_ME", "web-1:9100"),
-                _absent_expr().replace('up{instance=~"NOT_ENROLLED_EDIT_ME"}', "up")):
+def make_validator(entry=ENTRY_RE, skip_empty=False):
+    """Validator for an ENROLLED regex: one host:port, or (host:port|host:port|...): every entry a
+    literal name with a port, no wildcard, no anchor, no empty alternative."""
+    def validate(rx):
+        inner = rx[1:-1] if rx.startswith("(") and rx.endswith(")") else rx
+        assert inner, "empty regex"
+        for e in inner.split("|"):
+            if skip_empty and not e:
+                continue
+            assert re.fullmatch(entry, e), f"bad entry {e!r}"
+            assert ".." not in e
+        return True
+    return validate
+
+
+ENROLL_OK = ["web-1:9100", "192.0.2.10:9100", "(web-1:9100|db-1:9100)", "(web-1:9100|192.0.2.10:9100|a.example:9100)"]
+ENROLL_BAD = [".*", ".+", ".+:9100", "(a:9100||b:9100)", "(web-1:9100|)", "(|web-1:9100)", "web-1", "^web-1:9100",
+              "web-1:9100$", "web-.*:9100", "(web-1:9100|.*)", "web-[0-9]:9100", "NOT_ENROLLED_EDIT_M.", PLACEHOLDER, ""]
+
+
+def run_enroll_cases(validate):
+    for rx in ENROLL_OK:
+        validate(rx)
+    for rx in ENROLL_BAD:
+        try:
+            validate(rx)
+        except AssertionError:
+            continue
+        raise AssertionError(f"validator accepted {rx!r}")
+
+
+def test_shipped_rule_has_exactly_the_empty_placeholder():
+    check_shipped_placeholder(_absent_expr())
+
+
+def test_shipped_placeholder_check_bites():
+    ex = _absent_expr()
+    for bad in (ex.replace(PLACEHOLDER, "NOT_ENROLLED_EDIT_M."), ex.replace(PLACEHOLDER, ".+:9100"),
+                ex.replace(PLACEHOLDER, "web-1:9100"), ex.replace(PLACEHOLDER, "(web-1:9100|db-1:9100)"),
+                ex.replace(PLACEHOLDER, ".*")):
         with pytest.raises(AssertionError):
-            check_enrollment(bad)
+            check_shipped_placeholder(bad)
+
+
+def test_enrolled_validator_accepts_and_rejects():
+    run_enroll_cases(make_validator())
+
+
+@pytest.mark.parametrize("name,kw", [
+    ("wildcards", {"entry": r"[A-Za-z0-9.*+\[\]-]+:9100"}),
+    ("anchors", {"entry": r"[\^A-Za-z0-9.-]+:9100\$?"}),
+    ("no-port", {"entry": r"[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{2,5})?"}),
+    ("empty-alternative", {"skip_empty": True}),
+])
+def test_enrolled_validator_mutants_are_caught(name, kw):
+    with pytest.raises(AssertionError):
+        run_enroll_cases(make_validator(**kw))
+
+
+def test_documented_enrollment_example_passes_the_validator_inside_the_rule():
+    doc = DOC.read_text(encoding="utf-8")
+    ex = re.findall(r'up\{instance=~"([^"]+)"\}', doc)
+    enrolled = [x for x in ex if x != PLACEHOLDER]
+    assert enrolled, "the doc has no enrollment example"
+    for rx in enrolled:
+        make_validator()(rx)
+        # and it still reads as the missing-file selector once put into the shipped rule
+        got = selector_regex(_absent_expr().replace(PLACEHOLDER, rx))
+        make_validator()(got)
+        assert re.fullmatch(got, "web-1:9100") and not re.fullmatch(got, "other-1:9100")
 
 
 def test_docs_have_the_enrollment_step():

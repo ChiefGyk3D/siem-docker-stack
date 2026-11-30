@@ -27,8 +27,9 @@
 #
 # Signals: HUP, INT and TERM during the collector run stop and reap the whole collector process
 # group (TERM, then KILL after 5 s) and the failure line is published (exit 1). A signal during the
-# write phase is deferred: the rename completes, so the file is whole. SIGKILL cannot be handled: it
-# leaves at most a .host_update.*.tmp file (never a partial host_update.prom) and publishes nothing,
+# write phase is deferred to the rename: a signal that arrived before it publishes the failure line
+# instead (exit 1); one that arrives after it leaves the whole file alone and only makes the
+# exit 1. SIGKILL cannot be handled: it leaves at most a .host_update.*.tmp file (never a partial host_update.prom) and publishes nothing,
 # so the absence rule fires.
 #
 # The file is written to a temp file in the same directory (.host_update.XXXXXXXX.tmp, mode 0644)
@@ -268,14 +269,29 @@ fi
 
 now=$(date +%s 2>/dev/null) || die "date failed"
 is_uint "$now" || die "unexpected date output"
-kept+=("host_update_textfile_dropped_lines $dropped")
-kept+=("host_update_textfile_written_timestamp_seconds $now")
-body=$(printf '%s\n' "${kept[@]}" | sort)
+# Builds $body from $kept plus the two bookkeeping series.
+make_body() {
+    kept+=("host_update_textfile_dropped_lines $dropped")
+    kept+=("host_update_textfile_written_timestamp_seconds $now")
+    body=$(printf '%s\n' "${kept[@]}" | sort)
+}
+make_body
 
 # ---------------------------------------------------------------- atomic publish
 tmp=$(mktemp --suffix=.tmp -- "$dir/.host_update.XXXXXXXX") || die "cannot create a temp file in TEXTFILE_DIR"
 chmod 0644 -- "$tmp" || die "chmod failed" # MUTATE:chmod
 printf '%s\n' "$body" >"$tmp" || die "write failed"
+# A HUP, INT or TERM that arrived since the collector run (parsing, sorting, writing) is honored
+# here, immediately before the rename: the failure line is published instead and the run exits 1.
+if [ "$got_sig" -ne 0 ] && [ "$failed" -eq 0 ]; then # MUTATE:pre-rename
+    failed=1
+    kept=("host_update_check_success{host=\"$label\",tier=\"$tier\"} 0")
+    make_body
+    printf '%s\n' "$body" >"$tmp" || die "rewrite failed"
+fi
 mv -T -f -- "$tmp" "$target" || die "cannot publish $target_name"
 tmp=""
+# After the rename the file is whole and is not touched again; a signal that arrived since the last
+# check only changes the exit code (the run was terminated).
+if [ "$got_sig" -ne 0 ]; then failed=1; fi # MUTATE:post-rename
 exit "$failed"

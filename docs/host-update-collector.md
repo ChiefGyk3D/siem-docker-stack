@@ -297,7 +297,9 @@ the same directory, mode 0644, rename).
   A leftover `.host_update.*.tmp` from a killed run is ignored by node_exporter and removed by the next run.
 - **Signals.** SIGHUP, SIGINT or SIGTERM (for example `systemctl stop`) during the collector run stops
   and reaps the whole collector (TERM, KILL after 5 s) and publishes the failure line (exit 1). A signal
-  during the write phase is deferred, so the rename completes and the file is whole. SIGKILL cannot be
+  that arrives later (parsing, writing) is honored immediately before the rename: the failure line is
+  published instead and the run exits 1; a signal after the rename leaves the whole file alone and only
+  makes the exit code 1 (the run was terminated). SIGKILL cannot be
   handled: nothing is published (at most a `.tmp` file is left, never a partial `host_update.prom`), and
   the absence rule fires once the old file is 3 hours old.
 
