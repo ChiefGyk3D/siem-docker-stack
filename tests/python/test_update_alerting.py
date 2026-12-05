@@ -611,6 +611,19 @@ def test_up_to_date_and_exact_argv(tmp_path):
     assert calls == ["pfSense-upgrade -c", "pkg-static version -qRl <"]
 
 
+REPOC_WARNINGS = ('pfSense-repoc-static: exec_iobuf_cb: too much data, fd: 1 discarding: "FreeBSD_version\n'
+                  'pfSense-repoc-static: exec: callback failed: -1')
+
+
+def test_pfsense_repoc_healthy_output(tmp_path):
+    out = REPOC_WARNINGS + "\n>>> Updating repositories metadata...done.\nYour system is up to date"
+    r, _ = _run(tmp_path, out, "")
+    assert r.returncode == 0
+    m = _metrics(r.stdout)
+    assert m.pop("ok") == 1
+    assert len(m) == 6 and sum(m.values()) == 0
+
+
 def test_core_update_pending(tmp_path):
     r, _ = _run(tmp_path, "Version 99.9 is available\n", "pfSense-99.9   <\n")
     m = _metrics(r.stdout)
@@ -636,6 +649,27 @@ def _assert_failure(r):
     assert r.returncode != 0
     assert r.stdout.strip() == "pfsense_update_check_success value=0i"
     assert "pfsense_update_pending" not in r.stdout
+
+
+@pytest.mark.parametrize("out,rc,reason", [
+    (REPOC_WARNINGS.replace("failed: -1", "failed: -2") + "\nYour system is up to date", 0, "problem"),
+    (REPOC_WARNINGS + "\nsomething odd", 0, "unrecognized"),
+    (REPOC_WARNINGS + "\nYour system is up to date\nerror", 0, "problem"),
+    (REPOC_WARNINGS, 0, "empty"),
+    (REPOC_WARNINGS + "\nYour system is up to date", 3, "failed"),
+])
+def test_pfsense_repoc_other_output_fails_closed(tmp_path, out, rc, reason):
+    r, _ = _run(tmp_path, out, "", upgrade_rc=rc)
+    _assert_failure(r)
+    assert r.returncode == 1 and reason in r.stderr
+
+
+def test_pfsense_repoc_exit_2_pending(tmp_path):
+    r, _ = _run(tmp_path, REPOC_WARNINGS + "\n26.07.2 version of pfSense is available", "", upgrade_rc=2)
+    assert r.returncode == 0
+    m = _metrics(r.stdout)
+    assert m.pop("ok") == 1
+    assert m[("core", "false")] == 1 and m[("core", "true")] == 0
 
 
 def test_upgrade_check_failure_is_a_failure_not_healthy(tmp_path):

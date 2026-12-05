@@ -156,6 +156,11 @@ a recognized "version of pfSense is available" line, exit codes other than 0
 and 2, any other unknown line, error or warning wording, empty output, and
 healthy text mixed with update text.
 
+The script also ignores the `pfSense-repoc-static: exec_iobuf_cb: too much
+data, fd: 1 discarding:` diagnostic and the exact `pfSense-repoc-static: exec:
+callback failed: -1` line, after case and whitespace normalization. Other
+diagnostics and unexpected output still fail closed.
+
 Telegraf exec input for the firewall:
 
 ```toml
