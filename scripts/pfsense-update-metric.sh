@@ -41,6 +41,16 @@ command -v pkg-static >/dev/null 2>&1 || fail "pkg-static not found"
 # line below, or it fails closed.
 up_rc=0
 check_out=$(pfSense-upgrade -c 2>&1) || up_rc=$?
+# Ignore only the two known benign repository helper diagnostics.
+check_out=$(printf '%s\n' "$check_out" | tr '[:upper:]' '[:lower:]' | while IFS= read -r l; do
+    l="${l#"${l%%[![:space:]]*}"}"
+    l="${l%"${l##*[![:space:]]}"}"
+    case "$l" in
+        "pfsense-repoc-static: exec_iobuf_cb: too much data, fd: 1 discarding:"* | \
+        "pfsense-repoc-static: exec: callback failed: -1") continue ;;
+    esac
+    printf '%s\n' "$l"
+done)
 case "$up_rc" in
     0 | 2) ;;
     *) fail "pfSense-upgrade -c failed" ;;
