@@ -140,9 +140,10 @@ EOL
         *) fail "unexpected package name shape" ;;
     esac
     case "$name" in
+        pfSense-repoc-*) continue ;;
         pfSense-kernel-*) kernel=1 ;;
         pfSense-[0-9]* | pfSense-base-* | pfSense-boot-* | pfSense-default-config-* | \
-            pfSense-system-* | pfSense-repoc-* | pfSense-rc-* | php*-pfSense-module-*) core=1 ;;
+            pfSense-system-* | pfSense-rc-* | php*-pfSense-module-*) core=1 ;;
         *) package=1 ;;
     esac
 done <<EOF
