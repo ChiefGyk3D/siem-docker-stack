@@ -624,6 +624,31 @@ def test_pfsense_repoc_healthy_output(tmp_path):
     assert len(m) == 6 and sum(m.values()) == 0
 
 
+def test_repoc_package_alone_is_not_pending(tmp_path):
+    out = REPOC_WARNINGS + "\nYour system is up to date"
+    r, _ = _run(tmp_path, out, "pfSense-repoc-20261119.174039      <\n")
+    assert r.returncode == 0
+    m = _metrics(r.stdout)
+    assert m.pop("ok") == 1
+    assert len(m) == 6 and sum(m.values()) == 0
+
+
+def test_repoc_does_not_hide_system_update(tmp_path):
+    pkg = "pfSense-repoc-20261119.174039      <\npfSense-system-26.07.2_1 <\n"
+    r, _ = _run(tmp_path, "Your system is up to date", pkg)
+    assert r.returncode == 0
+    m = _metrics(r.stdout)
+    assert m.pop("ok") == 1
+    assert m[("core", "false")] == 1
+    assert sum(m.values()) == 1
+
+
+def test_malformed_repoc_package_fails_closed(tmp_path):
+    r, _ = _run(tmp_path, "Your system is up to date",
+                "pfSense-repoc-20261119.174039      < extra\n")
+    _assert_failure(r)
+
+
 def test_core_update_pending(tmp_path):
     r, _ = _run(tmp_path, "Version 99.9 is available\n", "pfSense-99.9   <\n")
     m = _metrics(r.stdout)
@@ -768,7 +793,6 @@ def test_real_pkg_version_output_is_classified(tmp_path):
     ("pfSense-boot-26.07.1   <", "core"),
     ("pfSense-default-config-26.07.1   <", "core"),
     ("pfSense-system-26.07.1   <", "core"),
-    ("pfSense-repoc-20261117.174617   <", "core"),
     ("pfSense-rc-26.07.1   <", "core"),
     ("php85-pfSense-module-26.07.1   <", "core"),
     ("pfSense-kernel-pfSense-26.07.1   <", "kernel"),
