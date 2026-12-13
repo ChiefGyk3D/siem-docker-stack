@@ -1,0 +1,57 @@
+"""Offline contract tests for the owner-run InfluxDB alias deployment."""
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts/live-deploy/apply-influx-alias.sh"
+
+
+def invoke(tmp_path, *extra, environment=None):
+    ssh = tmp_path / "ssh"
+    marker = tmp_path / "ssh-called"
+    ssh.write_text(f"#!/bin/sh\nprintf called > '{marker}'\nexit 99\n")
+    ssh.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}")
+    if environment:
+        env.update(environment)
+    args = ["bash", str(SCRIPT), "--host", "user@example", "--key", "/example/key",
+            "--compose-dir", "/example/compose", "--service", "influxdb",
+            "--grafana-container", "grafana", "--network", "example-network",
+            "--datasources-dir", "/example/datasources", *extra]
+    result = subprocess.run(args, text=True, capture_output=True, env=env, timeout=10)
+    return result, marker
+
+
+def test_plan_never_calls_ssh(tmp_path):
+    result, marker = invoke(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+    assert "plan" in result.stdout.lower()
+
+
+@pytest.mark.parametrize("option,value", [
+    ("--host", "user@example;id"),
+    ("--key", "/example/key $(id)"),
+    ("--compose-dir", "/example/../other"),
+    ("--service", "influxdb;id"),
+    ("--grafana-container", "grafana\nother"),
+    ("--network", "-bad"),
+    ("--datasources-dir", "/example/dir;id"),
+    ("--alias", "192.0.2.1"),
+])
+def test_bad_argument_is_rejected_before_ssh(tmp_path, option, value):
+    result, marker = invoke(tmp_path, option, value)
+    assert result.returncode != 0
+    assert not marker.exists()
+    assert "invalid" in result.stderr.lower()
+
+
+def test_bare_ipv4_influx_url_is_rejected(tmp_path):
+    result, marker = invoke(tmp_path, environment={"INFLUX_URL": "http://192.0.2.1:8086"})
+    assert result.returncode != 0
+    assert not marker.exists()
+    assert "influx_url" in result.stderr.lower()
