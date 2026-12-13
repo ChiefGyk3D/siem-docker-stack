@@ -39,9 +39,10 @@ Environment (all optional, the current values are the defaults):
   SIEM_CONFIG_DIR     private config directory with the file "router-path"
                       (default: $HOME/.config/doppler-siem)
   N8N_WEBHOOK_BASE    base of the contact point URL, up to /webhook/ (default: http://n8n)
-  INFLUX_URL          URL the two added datasources use (default: http://influxdb:8086).
-                      Set it to the real InfluxDB container address if another stack's
-                      service named influxdb makes the name ambiguous (see the runbook).
+  INFLUX_URL          Explicit URL override for the two datasources. Otherwise they use
+                      $INFLUXDB_ALERTING_URL, whose compose default is
+                      http://siem-influxdb:8086, a unique network alias.
+                      Keep these two UID definitions identical to the repo datasource file.
                       Every run prints "INFLUX_URL in effect". --apply refuses when it is
                       unset but the live datasource file has another URL (set it to keep
                       that URL, or to the default on purpose).
@@ -99,7 +100,8 @@ STAGE = os.environ.get("SIEM_STAGE_DIR") or os.path.join(os.path.expanduser("~")
 CONFIG_DIR = os.environ.get("SIEM_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".config", "doppler-siem")
 PATH_FILE = os.path.join(CONFIG_DIR, "router-path")
 WEBHOOK_BASE = os.environ.get("N8N_WEBHOOK_BASE", "http://n8n").rstrip("/")
-DEFAULT_INFLUX_URL = "http://influxdb:8086"
+DEFAULT_INFLUX_URL = "http://siem-influxdb:8086"
+INFLUX_VARIABLE = "$INFLUXDB_ALERTING_URL"
 INFLUX_URL = os.environ.get("INFLUX_URL") or DEFAULT_INFLUX_URL
 INFLUX_URL_SET = bool(os.environ.get("INFLUX_URL"))
 _CONTAINER = os.environ.get("GRAFANA_CONTAINER", "")
@@ -127,26 +129,33 @@ PORT = re.compile(r"[1-9][0-9]{0,4}")
 
 DATASOURCES = """apiVersion: 1
 
-# Extra InfluxDB datasources for the update alert rules. They carry fixed ids so
-# the provisioned rules can find them. The existing datasources are untouched.
 datasources:
-  - name: InfluxDB-pfSense-alerts
+  # --- InfluxDB: pfSense + Telegraf + UniFi Poller ---
+  - name: InfluxDB
     uid: influxdb-pfsense
     type: influxdb
     access: proxy
     url: {url}
     database: pfsense
+    user: $GRAFANA_INFLUX_USER
+    secureJsonData:
+      password: $GRAFANA_INFLUX_PASSWORD
     jsonData:
       httpMode: GET
 
-  - name: InfluxDB-UniFi-alerts
+  # --- InfluxDB: UniFi Poller ---
+  - name: InfluxDB-UniFi
     uid: influxdb-unifi
     type: influxdb
     access: proxy
     url: {url}
     database: unpoller
+    user: $GRAFANA_INFLUX_USER
+    secureJsonData:
+      password: $GRAFANA_INFLUX_PASSWORD
     jsonData:
       httpMode: GET
+
 """
 
 class GuardError(Exception):
@@ -165,8 +174,8 @@ def datasources_yaml(url=None, keep=""):
     """Content of the extra-datasources provisioning file. The URL goes into YAML
     unquoted, so only a plain http(s) URL is accepted (ValueError otherwise). keep is
     the verbatim text of live datasources to carry over (see kept_datasources)."""
-    url = url or INFLUX_URL
-    if not valid_url(url):
+    url = url or (INFLUX_URL if INFLUX_URL_SET else INFLUX_VARIABLE)
+    if url != INFLUX_VARIABLE and not valid_url(url):
         raise ValueError("INFLUX_URL is not a plain http(s) URL")
     text = DATASOURCES.format(url=url)
     if keep:
@@ -210,7 +219,7 @@ def influx_url_problem(old_text):
     """Message when INFLUX_URL is unset but the live file uses another URL, else ""."""
     if INFLUX_URL_SET:
         return ""
-    if any(u != DEFAULT_INFLUX_URL for u in live_influx_urls(old_text)):
+    if any(u not in (DEFAULT_INFLUX_URL, INFLUX_VARIABLE) for u in live_influx_urls(old_text)):
         return ("INFLUX_URL is not set but the live datasource file uses a different URL for the "
                 "InfluxDB datasources; this would reset it to the default")
     return ""

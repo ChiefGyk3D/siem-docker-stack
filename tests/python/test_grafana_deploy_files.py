@@ -813,7 +813,7 @@ datasources:
 
 def _influx(gd, monkeypatch, url=None):
     monkeypatch.setattr(gd, "INFLUX_URL_SET", url is not None)
-    monkeypatch.setattr(gd, "INFLUX_URL", url or "http://influxdb:8086")
+    monkeypatch.setattr(gd, "INFLUX_URL", url or "http://siem-influxdb:8086")
 
 def test_optional_rule_file_is_deployed_when_staged_and_skipped_when_absent(gd, env, capsys, monkeypatch):
     _influx(gd, monkeypatch)
@@ -869,7 +869,7 @@ def test_influx_url_in_effect_is_printed(gd, env, capsys, monkeypatch, args):
 def test_influx_url_default_is_labelled(gd, env, capsys, monkeypatch):
     _influx(gd, monkeypatch)
     _, out, _ = run(gd, capsys, ["--stage"])
-    assert "INFLUX_URL in effect: http://influxdb:8086 (default; INFLUX_URL is not set)" in out
+    assert "INFLUX_URL in effect: http://siem-influxdb:8086 (default; INFLUX_URL is not set)" in out
 
 def test_apply_refuses_unset_influx_url_when_live_url_differs(gd, env, capsys, monkeypatch):  # GUARD
     _influx(gd, monkeypatch)
@@ -889,7 +889,12 @@ def test_stage_and_dry_run_warn_but_do_not_refuse(gd, env, capsys, monkeypatch):
 
 def test_apply_proceeds_when_unset_and_live_url_is_the_default_or_absent(gd, env, capsys, monkeypatch):
     _influx(gd, monkeypatch)
-    (env.tmp / "ds.yml").write_text(DS_LIVE.format(url="http://influxdb:8086"), encoding="utf-8")
+    (env.tmp / "ds.yml").write_text(DS_LIVE.format(url="http://siem-influxdb:8086"), encoding="utf-8")
+    assert run(gd, capsys, ["--apply"])[0] == 0
+
+def test_apply_accepts_existing_variable_url(gd, env, capsys, monkeypatch):
+    _influx(gd, monkeypatch)
+    (env.tmp / "ds.yml").write_text(DS_LIVE.format(url="$INFLUXDB_ALERTING_URL"), encoding="utf-8")
     assert run(gd, capsys, ["--apply"])[0] == 0
 
 def test_apply_proceeds_when_influx_url_is_set_explicitly(gd, env, capsys, monkeypatch):

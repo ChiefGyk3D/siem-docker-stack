@@ -27,7 +27,7 @@ the values of the original deploy; override them for your host:
 | `SIEM_CONFIG_DIR` | `$HOME/.config/doppler-siem` | Private config directory: token file, router path file |
 | `N8N_CONTAINER`, `GRAFANA_CONTAINER` | `n8n`, `grafana` | Container names |
 | `N8N_BASE` | looked up at run time | Full n8n URL for the checks. Unset: found from the container's address on the siem network (`scripts/n8n_address.py`; see `N8N_CONTAINER`, `SIEM_NETWORK`, `N8N_PORT`) |
-| `INFLUX_URL` | `http://influxdb:8086` | URL of the two added datasources |
+| `INFLUX_URL` | unset | Explicit URL override for the two alert datasources; otherwise use `INFLUXDB_ALERTING_URL` |
 | `DOPPLER_PROJECT`, `DOPPLER_CONFIG` | unset | Only if your token is not already scoped; examples `homelab` and `prd_network` |
 
 ## 1. Prerequisites
@@ -896,10 +896,13 @@ unit's `OnFailure` leaves a journal notice.
 
 ## Alert datasource endpoint
 
-The repository's `alerting-influx.yml` uses `INFLUXDB_ALERTING_URL` in the
-Grafana process environment. Compose defaults it to
+The repository and generated `alerting-influx.yml` definitions for the pfSense
+and UniFi UIDs must stay identical. Both use `INFLUXDB_ALERTING_URL` in the
+Grafana process environment and reference `GRAFANA_INFLUX_USER` and
+`GRAFANA_INFLUX_PASSWORD` for the read-only account. Compose defaults it to
 `http://siem-influxdb:8086`; set a reachable InfluxDB 1.x URL when Grafana
 moves off `siem-net`. The shared `influxdb` alias can resolve to another
-project's server. The existing live deploy script generates its own file
-using `INFLUX_URL`; it does not deploy this repository datasource file or
-set `INFLUXDB_ALERTING_URL`. Do not provision both copies of the same UIDs.
+project's server. The live deploy script generates its own file and preserves an
+existing Twingate datasource. Set `INFLUX_URL` only to explicitly override the
+variable URL in the generated file. The script does not set
+`INFLUXDB_ALERTING_URL`. Do not provision both copies of the same UIDs.
