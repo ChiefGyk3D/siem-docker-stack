@@ -893,3 +893,13 @@ or stale" has `noDataState: Alerting`, reads a 6 hour window and fires on a 0 or
 no point at all. When the Twingate or Docker Hub call fails, the collector writes
 `twingate_update_check_success value=0i` (the run still exits non-zero), and the
 unit's `OnFailure` leaves a journal notice.
+
+## Alert datasource endpoint
+
+The repository's `alerting-influx.yml` uses `INFLUXDB_ALERTING_URL` in the
+Grafana process environment. Compose defaults it to
+`http://siem-influxdb:8086`; set a reachable InfluxDB 1.x URL when Grafana
+moves off `siem-net`. The shared `influxdb` alias can resolve to another
+project's server. The existing live deploy script generates its own file
+using `INFLUX_URL`; it does not deploy this repository datasource file or
+set `INFLUXDB_ALERTING_URL`. Do not provision both copies of the same UIDs.
