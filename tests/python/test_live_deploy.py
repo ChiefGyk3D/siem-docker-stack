@@ -236,14 +236,19 @@ COMPOSE = (
 
 
 def test_datasources_yaml_content(gdeploy):
-    data = yaml.safe_load(gdeploy.datasources_yaml())
+    text = gdeploy.datasources_yaml()
+    assert not re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", text)
+    data = yaml.safe_load(text)
+    repo = yaml.safe_load((REPO_ROOT / "docker/grafana/provisioning/datasources/alerting-influx.yml").read_text())
+    assert data == repo
     by = {d["uid"]: d for d in data["datasources"]}
     assert set(by) == {"influxdb-pfsense", "influxdb-unifi"}
     assert by["influxdb-pfsense"]["database"] == "pfsense" and by["influxdb-unifi"]["database"] == "unpoller"
     assert {d["name"] for d in data["datasources"]} == {"InfluxDB-pfSense-alerts", "InfluxDB-UniFi-alerts"}
     for d in data["datasources"]:
-        assert d["type"] == "influxdb" and d["url"] == gdeploy.INFLUX_URL
-        assert "password" not in json.dumps(d).lower()
+        assert d["type"] == "influxdb" and d["url"] == "$INFLUXDB_ALERTING_URL"
+        assert d["user"] == "$GRAFANA_INFLUX_USER"
+        assert d["secureJsonData"]["password"] == "$GRAFANA_INFLUX_PASSWORD"
 
 
 def test_datasources_yaml_url_override(gdeploy):
@@ -302,7 +307,7 @@ def test_grafana_deploy_stage_prints_the_plan(tmp_path):
     r = _run("grafana-deploy.py", ["--stage"], env)
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip().splitlines()[0] == "staged files ok; router path length 35"
-    assert "INFLUX_URL in effect: http://influxdb:8086" in r.stdout
+    assert "INFLUX_URL in effect: http://siem-influxdb:8086" in r.stdout
 
 
 def test_grafana_deploy_ships_the_heartbeat_rule_file(gdeploy):

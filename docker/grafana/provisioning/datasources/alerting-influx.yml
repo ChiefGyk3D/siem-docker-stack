@@ -1,0 +1,29 @@
+apiVersion: 1
+
+datasources:
+  # --- InfluxDB: pfSense + Telegraf + UniFi Poller ---
+  - name: InfluxDB-pfSense-alerts
+    uid: influxdb-pfsense
+    type: influxdb
+    access: proxy
+    url: $INFLUXDB_ALERTING_URL
+    database: pfsense
+    user: $GRAFANA_INFLUX_USER
+    secureJsonData:
+      password: $GRAFANA_INFLUX_PASSWORD
+    jsonData:
+      httpMode: GET
+
+  # --- InfluxDB: UniFi Poller ---
+  - name: InfluxDB-UniFi-alerts
+    uid: influxdb-unifi
+    type: influxdb
+    access: proxy
+    url: $INFLUXDB_ALERTING_URL
+    database: unpoller
+    user: $GRAFANA_INFLUX_USER
+    secureJsonData:
+      password: $GRAFANA_INFLUX_PASSWORD
+    jsonData:
+      httpMode: GET
+

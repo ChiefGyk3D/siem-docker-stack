@@ -386,6 +386,36 @@ def _rules():
     return out
 
 
+def _alert_datasources():
+    path = REPO_ROOT / "docker/grafana/provisioning/datasources/alerting-influx.yml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))["datasources"]
+
+
+def test_alert_datasources_have_no_ipv4():
+    for ds in _alert_datasources():
+        assert not re.search(r"(?<![0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])", json.dumps(ds))
+
+
+def test_rule_datasources_are_provisioned_once():
+    directory = REPO_ROOT / "docker/grafana/provisioning/datasources"
+    sources = [ds for path in directory.glob("*.yml")
+               for ds in yaml.safe_load(path.read_text(encoding="utf-8")).get("datasources", [])]
+    uids = [ds["uid"] for ds in sources]
+    referenced = {d["datasourceUid"] for _, _, rule in _rules() for d in rule["data"]}
+    referenced.discard("__expr__")
+    assert referenced <= set(uids), referenced - set(uids)
+    assert len(uids) == len(set(uids))
+    assert {ds["uid"]: ds["database"] for ds in _alert_datasources()} == {
+        "influxdb-pfsense": "pfsense", "influxdb-unifi": "unpoller"}
+
+
+def test_alert_datasource_urls_use_environment_and_safe_default():
+    assert all(ds["url"] == "$INFLUXDB_ALERTING_URL" for ds in _alert_datasources())
+    compose = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+    assert "INFLUXDB_ALERTING_URL=${INFLUXDB_ALERTING_URL:-http://siem-influxdb:8086}" in compose["services"]["grafana"]["environment"]
+    assert "siem-influxdb" in compose["services"]["influxdb"]["networks"]["siem-net"]["aliases"]
+
+
 def test_rule_schema():
     rules = _rules()
     assert len(rules) >= 6

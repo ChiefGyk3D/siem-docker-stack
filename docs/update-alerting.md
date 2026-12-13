@@ -664,3 +664,12 @@ The tests need Node on the path (the Code node source is executed for
 real). The script tests use fake `pfSense-upgrade` and `pkg-static` programs
 that record their arguments and reject any other argument, so they never
 touch a firewall.
+
+## Alert datasource endpoint
+
+Grafana reads `INFLUXDB_ALERTING_URL` for the pfSense and UniFi datasources.
+Compose defaults it to `http://siem-influxdb:8086`, the unique alias on
+`siem-net`. Set it in Grafana's environment to the reachable InfluxDB 1.x
+URL when Grafana moves off this network. The shared `influxdb` alias can
+resolve to another project's InfluxDB instance, so it is not safe here.
+The Twingate datasource still uses that shared alias and needs separate work.
