@@ -55,3 +55,51 @@ def test_bare_ipv4_influx_url_is_rejected(tmp_path):
     assert result.returncode != 0
     assert not marker.exists()
     assert "influx_url" in result.stderr.lower()
+
+LIB = ROOT / "scripts/live-deploy/lib-compose-alias.sh"
+
+
+def transform(tmp_path, content, service="influxdb", network="siem-net", alias="siem-influxdb"):
+    path = tmp_path / "compose.yml"
+    path.write_bytes(content)
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1"; compose_add_alias "$2" "$3" "$4" "$5"',
+         "bash", str(LIB), str(path), service, network, alias],
+        capture_output=True, timeout=10,
+    )
+    return result, path.read_bytes()
+
+
+@pytest.mark.parametrize("network_block,expected", [
+    (b"      - siem-net # keep\n", b"      siem-net: # keep\n        aliases:\n          - siem-influxdb\n"),
+    (b"      siem-net:\n", b"      siem-net:\n        aliases:\n          - siem-influxdb\n"),
+    (b"      siem-net:\n        aliases:\n          - existing # keep\n", b"      siem-net:\n        aliases:\n          - existing # keep\n          - siem-influxdb\n"),
+])
+def test_compose_shapes_and_idempotence(tmp_path, network_block, expected):
+    before = b"# header\nservices:\n  influxdb:\n    networks:\n" + network_block + b"  grafana: # other\n    image: example\n"
+    result, after = transform(tmp_path, before)
+    assert result.returncode == 0, result.stderr
+    assert after == before.replace(network_block, expected)
+    result, again = transform(tmp_path, after)
+    assert result.returncode == 0, result.stderr
+    assert again == after
+
+
+@pytest.mark.parametrize("content,service,network,alias", [
+    (b"services:\n  other:\n    networks:\n      - siem-net\n", "influxdb", "siem-net", "siem-influxdb"),
+    (b"services:\n  influxdb:\n    networks:\n      - siem-net\n  influxdb:\n    networks:\n      - siem-net\n", "influxdb", "siem-net", "siem-influxdb"),
+    (b"services:\n  influxdb:\n    image: example\n", "influxdb", "siem-net", "siem-influxdb"),
+    (b"services:\n  influxdb:\n    networks:\n      - other\n", "influxdb", "siem-net", "siem-influxdb"),
+    (b"services:\n  influxdb:\n    networks: [siem-net]\n", "influxdb", "siem-net", "siem-influxdb"),
+    (b"services:\n  influxdb:\n    networks:\n      siem-net:\n        ipv4_address: example\n", "influxdb", "siem-net", "siem-influxdb"),
+    (b"services:\r\n  influxdb:\r\n    networks:\r\n      - siem-net\r\n", "influxdb", "siem-net", "siem-influxdb"),
+    (b"services:\n\tinfluxdb:\n    networks:\n      - siem-net\n", "influxdb", "siem-net", "siem-influxdb"),
+    (b"services:\n  influxdb:\n    networks:\n      - siem-net\n", "BAD", "siem-net", "siem-influxdb"),
+    (b"services:\n  influxdb:\n    networks:\n      - siem-net\n", "influxdb", "bad.network", "siem-influxdb"),
+    (b"services:\n  influxdb:\n    networks:\n      - siem-net\n", "influxdb", "siem-net", "-bad"),
+])
+def test_compose_refuses_without_changes(tmp_path, content, service, network, alias):
+    result, after = transform(tmp_path, content, service, network, alias)
+    assert result.returncode == 1
+    assert len(result.stderr.splitlines()) == 1
+    assert after == content
