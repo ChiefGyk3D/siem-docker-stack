@@ -92,6 +92,17 @@ def test_grafana_datasources_schema():
         assert ds["jsonData"].get("tlsSkipVerify") is True
 
 
+def test_alerting_influx_names_do_not_collide_with_other_datasource_files():
+    directory = DOCKER / "grafana" / "provisioning" / "datasources"
+    alert_file = directory / "alerting-influx.yml"
+    alert_names = {ds["name"] for ds in _load(alert_file)["datasources"]}
+    assert alert_names == {"InfluxDB-pfSense-alerts", "InfluxDB-UniFi-alerts"}
+    for path in sorted(directory.glob("*.y*ml")):
+        if path != alert_file:
+            names = {ds["name"] for ds in _load(path).get("datasources", [])}
+            assert not alert_names & names, f"{path.name}: duplicate datasource names {alert_names & names}"
+
+
 @pytest.mark.parametrize(
     "path",
     [DOCKER / "opensearch" / "opensearch-hot.yml",

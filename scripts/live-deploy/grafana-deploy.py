@@ -131,7 +131,7 @@ DATASOURCES = """apiVersion: 1
 
 datasources:
   # --- InfluxDB: pfSense + Telegraf + UniFi Poller ---
-  - name: InfluxDB
+  - name: InfluxDB-pfSense-alerts
     uid: influxdb-pfsense
     type: influxdb
     access: proxy
@@ -144,7 +144,7 @@ datasources:
       httpMode: GET
 
   # --- InfluxDB: UniFi Poller ---
-  - name: InfluxDB-UniFi
+  - name: InfluxDB-UniFi-alerts
     uid: influxdb-unifi
     type: influxdb
     access: proxy

@@ -244,7 +244,7 @@ def test_datasources_yaml_content(gdeploy):
     by = {d["uid"]: d for d in data["datasources"]}
     assert set(by) == {"influxdb-pfsense", "influxdb-unifi"}
     assert by["influxdb-pfsense"]["database"] == "pfsense" and by["influxdb-unifi"]["database"] == "unpoller"
-    assert {d["name"] for d in data["datasources"]} == {"InfluxDB", "InfluxDB-UniFi"}
+    assert {d["name"] for d in data["datasources"]} == {"InfluxDB-pfSense-alerts", "InfluxDB-UniFi-alerts"}
     for d in data["datasources"]:
         assert d["type"] == "influxdb" and d["url"] == "$INFLUXDB_ALERTING_URL"
         assert d["user"] == "$GRAFANA_INFLUX_USER"
