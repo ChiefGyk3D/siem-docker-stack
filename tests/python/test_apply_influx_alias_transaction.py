@@ -1,4 +1,4 @@
-"""Backup, alias edit, influxdb recreate and verified rollback.
+"""Compose alias and Grafana datasource deployment with verified rollback.
 
 The fake ssh runs the remote command in a local bash against a sandbox
 directory. A fake docker and a fake cp sit first on PATH. Nothing touches a
@@ -18,6 +18,10 @@ OLD = "a" * 64
 NEW = "c" * 64
 OTHER = "b" * 64
 ALIAS = "siem-influxdb"
+
+TEMPLATE = ROOT / "docker/grafana/provisioning/datasources/alerting-influx.yml"
+RENDERED = TEMPLATE.read_text().replace("$INFLUXDB_ALERTING_URL", f"http://{ALIAS}:8086")
+ORIGINAL = "datasources: []\n"
 
 COMPOSE = """services:
   influxdb:
@@ -71,6 +75,7 @@ case "$1 $2" in
     tmpl=$3; shift 3
     case "$tmpl" in
     *Config.Env*) echo PATH=/bin; echo INFLUXDB_HTTP_AUTH_ENABLED=false ;;
+    *StartedAt*) cat "$FAKE_LOG/start" ;;
     *IPAddress*) cur_ip ;;
     *Aliases*)
         for id; do
@@ -79,8 +84,34 @@ case "$1 $2" in
             else echo "$id /influx influx"; fi
         done ;;
     esac ;;
+"restart grafana")
+    if [ -e "$FAKE_LOG/start" ]; then
+        echo 2026-01-01T00:00:02Z > "$FAKE_LOG/start"
+        touch "$FAKE_LOG/restoring"
+    else
+        echo 2026-01-01T00:00:01Z > "$FAKE_LOG/start"
+    fi
+    if [ -f "$DS" ]; then cat "$DS"; else echo absent; fi >> "$FAKE_LOG/snapshots"
+    if [[ "$SCENARIO" == restart_fails && ! -e "$FAKE_LOG/restoring" ]]; then exit 1; fi ;;
+"logs --since")
+    [[ "$3" == "$(cat "$FAKE_LOG/start")" && "$4" == grafana ]] || exit 98
+    if [ ! -e "$FAKE_LOG/restoring" ]; then
+        case "$SCENARIO" in
+            provisioning_corrupt) echo corrupt > "$DS".bak-*; exit 1 ;;
+            provisioning*) echo 'logger=provisioning.datasources level=error msg="Unable to provision"' >&2 ;;
+            evaluation) echo 'logger=ngalert.scheduler level=error msg="Failed to evaluate rule"' ;;
+            logs_fail) exit 1 ;;
+        esac
+    fi
+    echo 'logger=provisioning.datasources level=info msg="finished"'
+    echo 'logger=other level=error msg="unrelated"' ;;
 "exec "*)
     case "$*" in
+    *api/health*)
+        [[ "$2" == grafana ]] || exit 97
+        if [[ "$SCENARIO" == timeout && ! -e "$FAKE_LOG/restoring" ]]; then exit 1; fi
+        if [[ "$SCENARIO" == provisioning_unhealthy && -e "$FAKE_LOG/restoring" ]]; then exit 1; fi
+        echo '{"database": "ok"}' ;;
     *getent*)
         if [ "$SCENARIO" = alias_unresolved ]; then exit 2; fi
         if [[ "$SCENARIO" == alias_wrong* ]]; then echo "192.0.2.99 $ALIAS"; exit 0; fi
@@ -104,6 +135,12 @@ def run(tmp_path, scenario="ok", corrupt_cp=0, compose_text=COMPOSE):
     bin_dir.mkdir()
     log.mkdir()
     comp.mkdir()
+    ds = tmp_path / "datasources" / "alerting-influx.yml"
+    ds.parent.mkdir(mode=0o700)
+    if scenario != "evaluation":
+        ds.write_text(RENDERED if scenario.endswith("unchanged") else ORIGINAL)
+    if scenario == "install_refused":
+        ds.write_text("uid: unrelated\n")
     (comp / "docker-compose.yml").write_text(compose_text)
     target = comp / "docker-compose.yml"
     if os.geteuid() == 0:
@@ -121,7 +158,7 @@ exec /bin/cat "$@"
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", FAKE_LOG=str(log),
-               SCENARIO=scenario, OLD=OLD, NEW=NEW, OTHER=OTHER, ALIAS=ALIAS,
+               SCENARIO=scenario, DS=str(ds), OLD=OLD, NEW=NEW, OTHER=OTHER, ALIAS=ALIAS,
                COMPOSE_FILE=str(comp / "docker-compose.yml"), CORRUPT_CP=str(corrupt_cp),
                APPLY_POLL_SLEEP="0", TMPDIR=str(tmp_path))
     result = subprocess.run(
@@ -129,7 +166,7 @@ exec /bin/cat "$@"
          "--compose-dir", str(comp), "--service", "influxdb",
          "--grafana-container", "grafana", "--network", "example-network",
          "--compose-network", "example",
-         "--datasources-dir", "/example/datasources"],
+         "--datasources-dir", str(ds.parent)],
         capture_output=True, text=True, env=env, timeout=60,
     )
     docker = (log / "docker").read_text().splitlines() if (log / "docker").exists() else []
@@ -142,10 +179,17 @@ def backups(comp):
     return sorted(comp.glob("docker-compose.yml.bak-*"))
 
 
-def test_happy_path_applies_alias_then_stops_before_datasource(tmp_path):
+def test_happy_path_applies_alias_then_datasource(tmp_path):
     result, comp, docker = run(tmp_path)
-    assert result.returncode != 0
-    assert "Datasource install is not wired yet" in result.stderr
+    assert result.returncode == 0, result.stderr
+    ds = tmp_path / "datasources" / "alerting-influx.yml"
+    assert ds.read_text() == RENDERED
+    backup, = ds.parent.glob("alerting-influx.yml.bak-*")
+    assert backup.read_text() == ORIGINAL
+    assert (tmp_path / "log/snapshots").read_text() == RENDERED
+    assert "getent hosts" in docker[docker.index("restart grafana") - 1]
+    assert "/api/health" in docker[-2]
+    assert docker[-1] == "logs --since 2026-01-01T00:00:01Z grafana"
     assert "ROLLED BACK" not in result.stdout + result.stderr
     live = (comp / "docker-compose.yml").read_text()
     assert ALIAS in live
@@ -153,7 +197,8 @@ def test_happy_path_applies_alias_then_stops_before_datasource(tmp_path):
     assert bak.read_text() == COMPOSE
     ups = [c for c in docker if c.startswith("compose up")]
     assert ups == ["compose up -d --no-deps --force-recreate influxdb"]
-    assert not any(c.startswith(("restart", "stop", "rm", "compose down")) for c in docker)
+    assert [c for c in docker if c.startswith("restart")] == ["restart grafana"]
+    assert not any(c.startswith(("stop", "rm", "compose down")) for c in docker)
     assert "compose config -q" in docker
     assert not list(comp.glob("*.new")) and not list(comp.glob("*.alias.*"))
 
@@ -166,6 +211,8 @@ def test_failure_after_edit_rolls_back_and_verifies(tmp_path, scenario):
     assert result.returncode != 0
     assert "ROLLED BACK" in out and "ROLLBACK FAILED" not in out
     assert "not wired yet" not in out
+    assert not any(c.startswith("restart") for c in docker)
+    assert (tmp_path / "datasources/alerting-influx.yml").read_text() == ORIGINAL
     assert (comp / "docker-compose.yml").read_text() == COMPOSE
     ups = [c for c in docker if c.startswith("compose up")]
     if scenario == "config_fails":
@@ -216,3 +263,37 @@ def test_unsupported_compose_changes_nothing(tmp_path):
     assert "alias edit failed" in result.stderr
     assert (comp / "docker-compose.yml").read_text() == "services:\n  other:\n    image: x\n"
     assert [c for c in docker if c.startswith("compose up")] == []
+
+
+def test_unchanged_still_checks_grafana(tmp_path):
+    result, _, docker = run(tmp_path, "unchanged")
+    assert result.returncode == 0, result.stderr
+    assert docker.count("restart grafana") == 1
+    assert docker[-1].startswith("logs --since")
+    assert not list((tmp_path / "datasources").glob("*.bak-*"))
+
+
+@pytest.mark.parametrize("scenario", ["provisioning", "evaluation", "timeout", "logs_fail",
+                                      "provisioning_unchanged", "install_refused", "restart_fails"])
+def test_grafana_failure_restores_before_compose(tmp_path, scenario):
+    result, comp, docker = run(tmp_path, scenario)
+    assert result.returncode == 1 and "ROLLED BACK" in result.stderr, result.stderr
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+    assert docker.count("restart grafana") == (1 if scenario == "install_refused" else 2)
+    assert docker.count("compose up -d --no-deps --force-recreate influxdb") == 2
+    last_restart = max(i for i, c in enumerate(docker) if c == "restart grafana")
+    assert any(c.startswith("compose up") for c in docker[last_restart + 1:])
+    expected = {"evaluation": "absent\n", "provisioning_unchanged": RENDERED,
+                "install_refused": "uid: unrelated\n"}.get(scenario, ORIGINAL)
+    first = "" if scenario == "install_refused" else RENDERED
+    assert (tmp_path / "log/snapshots").read_text() == first + expected
+    if scenario == "timeout":
+        assert sum("/api/health" in c for c in docker[:last_restart]) == 30
+
+
+@pytest.mark.parametrize("scenario", ["provisioning_unhealthy", "provisioning_corrupt"])
+def test_failed_grafana_recovery_still_restores_compose(tmp_path, scenario):
+    result, comp, docker = run(tmp_path, scenario)
+    assert result.returncode == 3 and "ROLLBACK FAILED" in result.stderr
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+    assert docker.count("compose up -d --no-deps --force-recreate influxdb") == 2

@@ -31,6 +31,9 @@ def test_plan_never_calls_ssh(tmp_path):
     assert result.returncode == 0, result.stderr
     assert not marker.exists()
     assert "plan" in result.stdout.lower()
+    for step in ("alerting-influx.yml", "restart only Grafana", "/api/health",
+                 "provisioning", "rule evaluation", "restore", "compose"):
+        assert step in result.stdout
 
 
 @pytest.mark.parametrize("option,value", [
