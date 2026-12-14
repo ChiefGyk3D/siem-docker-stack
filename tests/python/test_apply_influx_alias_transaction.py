@@ -48,7 +48,15 @@ if [[ $SCENARIO == swap_backup && $cmd == *"cp -p"* ||
     mv "$COMPOSE_FILE" "$COMPOSE_FILE.original"
     ln -s "$COMPOSE_FILE.original" "$COMPOSE_FILE"
 fi
-if [[ $SCENARIO == snapshot_disconnect && $cmd == *bak-snapshot-* && $cmd != *"rm -f"* ]]; then
+if [[ $SCENARIO == late_* && ! -e $FAKE_LOG/command ]]; then
+    case "$SCENARIO:$cmd" in
+        late_replace:*"mv -fT"*|late_recreate:*"docker compose up"*|late_snapshot:*bak-snapshot-*)
+            cat > "$FAKE_LOG/queued"
+            printf '%s' "$cmd" > "$FAKE_LOG/command"
+            exit 255 ;;
+    esac
+fi
+if [[ $SCENARIO == snapshot_disconnect && $cmd == *bak-snapshot-* && ! -e $FAKE_LOG/disconnected ]]; then
     bash -c "$cmd" || exit 98
     touch "$FAKE_LOG/disconnected"
     exit 255
@@ -62,6 +70,10 @@ fi
 if [[ $SCENARIO == queued && $cmd == "docker restart"* ]]; then
     bash -c "$(cat "$FAKE_LOG/command")" < "$FAKE_LOG/queued" >/dev/null
     echo "$?" > "$FAKE_LOG/late_status"
+fi
+if [[ $SCENARIO == rollback_busy && -f $FAKE_LOG/block ]]; then
+    exec 8<>"$lock"
+    flock -n 8 || exit 98
 fi
 if [ "$SCENARIO" = ssh_down ]; then exit 255; fi
 if [[ $SCENARIO == lost* && $cmd == "bash -s -- 'install' "* ]]; then
@@ -77,6 +89,9 @@ FAKE_CP = """#!/usr/bin/env bash
 n=$(( $(cat "$FAKE_LOG/cp_count" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$FAKE_LOG/cp_count"
 if [[ $n == 1 ]]; then stat -c %a "${@: -1}" > "$FAKE_LOG/mode"; fi
+if [[ ${@: -1} == *bak-snapshot-* ]]; then
+    if [[ ! -f $FAKE_LOG/lock ]] || flock -n "$FAKE_LOG/lock" true; then echo open; else echo locked; fi >> "$FAKE_LOG/copy_locks"
+fi
 /bin/cp "$@" || exit $?
 if [ "$n" = "${CORRUPT_CP:-0}" ]; then
     for last; do :; done
@@ -94,8 +109,10 @@ cur_ip() { if [ "$(cur_cid)" = "$NEW" ]; then echo 192.0.2.3; else echo 192.0.2.
 case "$1 $2" in
 "compose ps") cur_cid ;;
 "compose config")
+    if [[ $SCENARIO == rollback_busy ]] && has_alias; then touch "$FAKE_LOG/block"; exit 1; fi
     if [ "$SCENARIO" = config_fails ] && has_alias; then echo bad >&2; exit 1; fi ;;
 "compose up")
+    if [[ ! -f $FAKE_LOG/lock ]] || flock -n "$FAKE_LOG/lock" true; then echo open; else echo locked; fi >> "$FAKE_LOG/up_locks"
     n=$(( $(cat "$FAKE_LOG/up_count" 2>/dev/null || echo 0) + 1 ))
     echo "$n" > "$FAKE_LOG/up_count"
     if [ "$SCENARIO" = recreate_fails ] && has_alias; then exit 1; fi
@@ -156,7 +173,8 @@ case "$1 $2" in
         case "$SCENARIO" in
             partial) echo "$msg uid=influxdb-unifi-other" ;;
             wrong_uid) echo "$msg name=InfluxDB-UniFi-alerts uid=other" ;;
-            *) echo "$msg name=InfluxDB-UniFi-alerts" ;;
+            name_only) echo "$msg name=InfluxDB-UniFi-alerts" ;;
+            *) echo "$msg uid=influxdb-unifi" ;;
         esac
     fi
     echo 'logger=other level=error msg="unrelated"' ;;
@@ -229,6 +247,13 @@ def run(tmp_path, scenario="ok", corrupt_cp=0, compose_text=COMPOSE):
         target.unlink()
         target.mkdir()
     before = target.stat()
+    if scenario == "mode_ignored":
+        chmod = bin_dir / "chmod"
+        chmod.write_text("""#!/usr/bin/env bash
+if [[ ${@: -1} == "$COMPOSE_FILE".bak-* ]]; then exit 0; fi
+exec /bin/chmod "$@"
+""")
+        chmod.chmod(0o755)
     if scenario == "write_fails":
         writer = bin_dir / "cat"
         writer.write_text("""#!/bin/sh
@@ -237,19 +262,28 @@ exec /bin/cat "$@"
 """)
         writer.chmod(0o755)
     move = """#!/usr/bin/env bash
+if [[ ${@: -1} == "$COMPOSE_FILE" ]]; then
+    if [[ ! -f $FAKE_LOG/lock ]] || flock -n "$FAKE_LOG/lock" true; then echo open; else echo locked; fi >> "$FAKE_LOG/move_locks"
+fi
 if [[ ${@: -1} == "$DS" ]]; then
-    if flock -n "$FAKE_LOG/lock" true; then echo open; else echo locked; fi >> "$FAKE_LOG/locks"
+    if [[ ! -f $FAKE_LOG/lock ]] || flock -n "$FAKE_LOG/lock" true; then echo open; else echo locked; fi >> "$FAKE_LOG/locks"
 fi
 exec /bin/mv "$@"
 """
-    for name, body in (("mv", move), ("ssh", FAKE_SSH), ("docker", FAKE_DOCKER), ("cp", FAKE_CP),
+    remove = """#!/usr/bin/env bash
+if [[ $* == *bak-snapshot-* ]]; then
+    if [[ ! -f $FAKE_LOG/lock ]] || flock -n "$FAKE_LOG/lock" true; then echo open; else echo locked; fi >> "$FAKE_LOG/remove_locks"
+fi
+exec /bin/rm "$@"
+"""
+    for name, body in (("rm", remove), ("mv", move), ("ssh", FAKE_SSH), ("docker", FAKE_DOCKER), ("cp", FAKE_CP),
                        ("sleep", "#!/bin/sh\nexit 0\n")):
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", FAKE_LOG=str(log),
                SCENARIO=scenario, DS=str(ds), OLD=OLD, NEW=NEW, OTHER=OTHER, ALIAS=ALIAS,
                COMPOSE_FILE=str(comp / "docker-compose.yml"), CORRUPT_CP=str(corrupt_cp),
-               REMOTE_TIMEOUT="1" if scenario == "busy" else "60", APPLY_POLL_SLEEP="1", TMPDIR=str(tmp_path))
+               REMOTE_TIMEOUT="1" if scenario in ("busy", "rollback_busy") else "60", APPLY_POLL_SLEEP="1", TMPDIR=str(tmp_path))
     if scenario == "busy":
         lock = (log / "lock").open("x")
         os.fchmod(lock.fileno(), 0o600)
@@ -266,6 +300,11 @@ exec /bin/mv "$@"
     finally:
         if scenario == "busy":
             lock.close()
+    if scenario.startswith("late_"):
+        assert result.returncode == 1 and "ROLLED BACK" in result.stderr, result.stderr
+        late = subprocess.run(["bash", "-c", (log / "command").read_text()],
+                              input=(log / "queued").read_bytes(), env=env, timeout=5)
+        assert late.returncode != 0
     docker = (log / "docker").read_text().splitlines() if (log / "docker").exists() else []
     after = target.stat()
     assert (after.st_mode, after.st_uid, after.st_gid) == (before.st_mode, before.st_uid, before.st_gid)
@@ -438,7 +477,7 @@ def test_bad_snapshot_stops_before_install(tmp_path):
     assert not list((tmp_path / "datasources").glob("*.bak-*"))
 
 
-@pytest.mark.parametrize("scenario", ["source_change", "type_change", "fewer", "partial", "wrong_uid"])
+@pytest.mark.parametrize("scenario", ["source_change", "type_change", "fewer", "partial", "wrong_uid", "name_only"])
 def test_identity_change_rolls_back(tmp_path, scenario):
     result, comp, _ = run(tmp_path, scenario)
     assert result.returncode == 1 and "ROLLED BACK" in result.stderr
@@ -455,7 +494,32 @@ def test_backup_creation_mode(tmp_path):
     result, comp, _ = run(tmp_path)
     assert result.returncode == 0
     assert (tmp_path / "log/mode").read_text().strip() == "600"
-    assert backups(comp)[0].stat().st_mode == (comp / "docker-compose.yml").stat().st_mode
+    assert backups(comp)[0].stat().st_mode & 0o7777 == 0o600
+
+
+def test_incorrect_backup_mode_stops_before_edit(tmp_path):
+    result, comp, docker = run(tmp_path, "mode_ignored")
+    assert result.returncode == 1 and "PREFLIGHT FAILED" in result.stderr
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+    assert not any(c.startswith("compose up") for c in docker)
+
+
+@pytest.mark.parametrize("scenario", ["late_replace", "late_recreate", "late_snapshot"])
+def test_late_work_refused_after_rollback(tmp_path, scenario):
+    _, comp, docker = run(tmp_path, scenario)
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+    assert not list((tmp_path / "datasources").glob("*.bak-snapshot-*"))
+    assert sum(c.startswith("compose up") for c in docker) == {
+        "late_replace": 0, "late_recreate": 1, "late_snapshot": 2,
+    }[scenario]
+
+
+@pytest.mark.parametrize("operation", ["move", "up", "copy", "remove"])
+def test_mutations_hold_lock(tmp_path, operation):
+    result, _, _ = run(tmp_path, "provisioning")
+    assert "ROLLED BACK" in result.stderr
+    count = 2 if operation in ("move", "up") else 1
+    assert (tmp_path / "log" / f"{operation}_locks").read_text().splitlines() == ["locked"] * count
 
 
 @pytest.mark.parametrize("scenario", ["swap_backup", "swap_replace"])
@@ -478,6 +542,15 @@ def test_lock_unavailable(tmp_path, scenario):
     assert result.returncode == 3 and "ROLLBACK FAILED" in result.stderr
     assert (comp / "docker-compose.yml").read_text() == COMPOSE
     assert (tmp_path / "datasources/alerting-influx.yml").read_text() == ORIGINAL
+
+
+def test_rollback_lock_timeout_stops_before_restore(tmp_path):
+    result, comp, docker = run(tmp_path, "rollback_busy")
+    assert (tmp_path / "log/block").exists()
+    assert result.returncode == 3 and "ROLLBACK FAILED" in result.stderr
+    assert "ROLLED BACK" not in result.stderr
+    assert ALIAS in (comp / "docker-compose.yml").read_text()
+    assert not any(c.startswith("compose up") for c in docker)
 
 
 def test_locked_replacements(tmp_path):

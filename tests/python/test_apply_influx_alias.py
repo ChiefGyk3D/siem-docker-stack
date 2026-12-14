@@ -33,7 +33,7 @@ def test_plan_never_calls_ssh(tmp_path):
     assert "plan" in result.stdout.lower()
     for step in ("alerting-influx.yml", "restart only Grafana", "/api/health",
                  "snapshot", "mount", "symlink", "database names", "SHA-256",
-                 "provisioning", "rule evaluation", "restore", "compose"):
+                 "provisioning", "rule evaluation", "restore", "compose", "0600", "ticket", "explicit UID"):
         assert step in result.stdout
 
 

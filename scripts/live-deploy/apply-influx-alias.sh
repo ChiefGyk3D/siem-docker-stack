@@ -58,11 +58,11 @@ poll_sleep=${APPLY_POLL_SLEEP-2}
 [[ $poll_sleep =~ ^[1-9][0-9]?$ && $poll_sleep -le 30 ]] || invalid APPLY_POLL_SLEEP
 if [[ $mode == plan ]]; then
     printf '%s\n' 'Plan: validate REMOTE_TIMEOUT (1-600) and APPLY_POLL_SLEEP (1-30), SSH, alias ownership, authentication, InfluxDB storage and Grafana mount against GF_PATHS_PROVISIONING.'
-    printf '%s\n' 'Plan: recheck regular compose file (no symlink) at backup (umask 077, preserve metadata) and replacement. Recreate InfluxDB and verify mount type/source, database names and nondecreasing measurement counts per database.'
-    printf '%s\n' 'Plan: after alias resolution, verify a locally named noclobber SHA-256 snapshot or record absence, then install alerting-influx.yml under flock.'
+    printf '%s\n' 'Plan: recheck regular compose file (no symlink) at backup (umask 077, verify 0600) and replacement. Check the ticket under lock for replacement and InfluxDB recreation. Verify mount type/source, database names and nondecreasing measurement counts per database.'
+    printf '%s\n' 'Plan: after alias resolution, use flock and the ticket to create and verify a noclobber SHA-256 snapshot or record absence, then install alerting-influx.yml.'
     printf '%s\n' 'Plan: restart only Grafana, verify the mounted file SHA-256 and poll /api/health inside the container up to 30 times.'
-    printf '%s\n' 'Plan: require provisioning evidence since restart for every UID (name only when UID is absent) and reject provisioning or alert rule evaluation errors.'
-    printf '%s\n' 'Plan: on failure reacquire the same lock within REMOTE_TIMEOUT to inspect and restore the datasource or report ROLLBACK FAILED. Verify Grafana, restored compose and InfluxDB before snapshot cleanup.'
+    printf '%s\n' 'Plan: require an explicit UID in provisioning logs since restart for each datasource (names alone never count) and reject provisioning or alert rule evaluation errors.'
+    printf '%s\n' 'Plan: on failure reacquire the same lock within REMOTE_TIMEOUT to revoke the ticket before restore or report ROLLBACK FAILED. Verify Grafana, restored compose and InfluxDB before locked snapshot cleanup.'
     exit 0
 fi
 # Apply mode, step 1: read-only preflight. Nothing here changes the remote host.
@@ -73,7 +73,7 @@ preflight_fail() {
     exit 1
 }
 remote() {
-    timeout "$REMOTE_TIMEOUT" ssh -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes \
+    timeout "${2:-$REMOTE_TIMEOUT}" ssh -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes \
         -o ConnectTimeout=10 -- "$host" "$1"
 }
 
@@ -237,24 +237,60 @@ remote_sum() {
     printf '%s\n' "$out"
 }
 
+# Store the run ticket in the existing lock inode. Only the initial SSH
+# request can issue it. No work is dispatched until that request succeeds.
+lock=/run/siem-influx-alias.lock
+lock_guard=$(
+    cat /dev/stdin <<'REMOTE'
+action=$1 lock=$2 ticket=$3 wait=$4
+shift 4
+[[ ! -L $lock ]] || exit 1
+if [[ ! -e $lock ]]; then
+    (umask 077 && set -C && : >"$lock") || exit 1
+fi
+[[ -f $lock && ! -L $lock && -O $lock && $(stat -c %a -- "$lock") == 600 ]] || exit 1
+exec 9<>"$lock" || exit 1
+flock -w "$wait" 9 || exit 1
+case $action in
+    issue) echo "$ticket" >"$lock" || exit 1 ;;
+    restore | rollback | recover) [[ $(<"$lock") == "revoked-$ticket" ]] || exit 1 ;;
+    *) [[ $(<"$lock") == "$ticket" ]] || exit 1 ;;
+esac
+REMOTE
+)
+
+# The fixed Bash snippets contain no single quotes. Pass validated paths
+# and identifiers as arguments, keeping stdin available for Compose YAML.
+locked_remote() {
+    remote "bash -c '$lock_guard
+$2' bash '$1' '$lock' '$ticket' '$REMOTE_TIMEOUT' ${3-}" "${4:-$REMOTE_TIMEOUT}"
+}
+
 # Stage and verify on the remote filesystem before publishing either version.
 replace_compose() {
-    local writer='cat >'
-    if [[ $1 == restore ]]; then
-        writer="cp -- '$bak'"
-    fi
-    remote "
-        tmp=\$(mktemp -- '$compose_dir/.$compose_file.XXXXXXXX') || exit 1
-        trap 'rm -f -- \"\$tmp\"' EXIT
-        trap 'exit 1' HUP INT TERM
-        $writer \"\$tmp\" &&
-        sum=\$(sha256sum < \"\$tmp\") &&
-        [ \"\${sum%% *}\" = '$2' ] &&
-        chown --reference='$cf' -- \"\$tmp\" &&
-        chmod --reference='$cf' -- \"\$tmp\" &&
-        [ -f '$cf' ] && [ ! -L '$cf' ] &&
-        mv -fT -- \"\$tmp\" '$cf'
-    "
+    locked_remote "$1" "
+        dir=\$1 file=\$2 bak=\$3 expected=\$4
+        cf=\$dir/\$file
+        tmp=\$(mktemp -- \"\$dir/.\$file.XXXXXXXX\") || exit 1
+        cleanup() { rm -f -- \"\$tmp\"; }
+        trap cleanup EXIT
+        trap \"exit 1\" HUP INT TERM
+        if [[ \$action == restore ]]; then
+            cp -- \"\$bak\" \"\$tmp\" || exit 1
+        else
+            cat >\"\$tmp\" || exit 1
+        fi
+        sum=\$(sha256sum <\"\$tmp\") &&
+        [[ \${sum%% *} == \"\$expected\" ]] &&
+        chown --reference=\"\$cf\" -- \"\$tmp\" &&
+        chmod --reference=\"\$cf\" -- \"\$tmp\" &&
+        [[ -f \$cf && ! -L \$cf ]] &&
+        mv -fT -- \"\$tmp\" \"\$cf\"
+    " "'$compose_dir' '$compose_file' '$bak' '$2'"
+}
+
+recreate_influx() {
+    locked_remote "$1" "cd \"\$1\" && docker compose up -d --no-deps --force-recreate \"\$2\"" "'$compose_dir' '$service'" 180
 }
 
 # Bounded wait until the service container answers a database query.
@@ -332,59 +368,53 @@ datasource_state() {
 }
 
 snapshot_datasource() {
-    local suffix sum status
+    local suffix status
     suffix=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]') || return 1
     [[ $suffix =~ ^[0-9a-f]{32}$ ]] || return 1
     ds_snapshot=$ds_target.bak-snapshot-$suffix
     printf 'Reserved datasource snapshot path: %s\n' "$ds_snapshot"
-    remote "bash -c '
-        source /dev/stdin && _datasource_check_dir \"\$1\" || exit 73
-        umask 077 && set -C && : > \"\$2\" || exit 73
-    ' bash '$datasources_dir' '$ds_snapshot'" <"$ds_lib" || {
+    locked_datasource snapshot || {
         status=$?
-        # A confirmed collision belongs to someone else. On transport loss
-        # keep the reserved path so recovery can remove our partial snapshot.
+        # A confirmed collision belongs to someone else.
         if ((status == 73)); then ds_snapshot=NONE; fi
         return 1
     }
-    if [[ $ds_before != NONE ]]; then
-        remote "cp -T -- '$ds_target' '$ds_snapshot'" || return 1
-        sum=$(remote_sum "$ds_snapshot") && [[ $sum == "$ds_before" ]] || return 1
-    fi
     printf 'Datasource snapshot: %s (sha256 %s)\n' "$ds_snapshot" "$ds_before"
 }
 
 cleanup_snapshot() {
-    [[ $ds_snapshot == NONE ]] || remote "rm -f -- '$ds_snapshot'"
+    locked_remote "$1" "
+        if [[ \$1 != NONE ]]; then rm -f -- \"\$1\" || exit 1; fi
+        : >\"\$lock\"
+    " "'$ds_snapshot'"
 }
 
-# Both actions execute in one remote shell with fd 9 held through the
-# final rename or verification. The reserved snapshot also acts as a ticket
-# for an install that has not yet acquired the lock when SSH times out.
 locked_datasource() {
     local action=$1 encoded=${2-}
     cat "$ds_lib" >"$work/action" || return 1
+    printf '\n%s\n' "$lock_guard" >>"$work/action" || return 1
     cat >>"$work/action" <<'REMOTE' || return 1
-action=$1 dir=$2 snapshot=$3 before=$4 lock=$5
+dir=$1 snapshot=$2 before=$3
 target=$dir/alerting-influx.yml
-[[ ! -L $lock ]] || exit 1
-if [[ ! -e $lock ]]; then
-    (umask 077 && set -C && : >"$lock") || exit 1
+if [[ $action == snapshot ]]; then
+    _datasource_check_dir "$dir" || exit 73
+    (umask 077 && set -C && : >"$snapshot") || exit 73
+    if [[ $before != NONE ]]; then
+        cp -T -- "$target" "$snapshot" || exit 1
+        sum=$(sha256sum -- "$snapshot") && [[ ${sum%% *} == "$before" ]] || exit 1
+    fi
+    exit 0
 fi
-[[ -f $lock && ! -L $lock && -O $lock && $(stat -c %a -- "$lock") == 600 ]] || exit 1
-exec 9<>"$lock" || exit 1
-flock -w "$6" 9 || exit 1
 [[ -f $snapshot && ! -L $snapshot ]] || exit 1
 if [[ $action == install ]]; then
     [[ $(stat -c %a -- "$snapshot") == 600 ]] || exit 1
     src=$(mktemp) || exit 1
     trap 'rm -f -- "$src"' EXIT
-    base64 -d >"$src" <<<"$8" || exit 1
-    datasource_install "$src" "$dir" "$7"
+    base64 -d >"$src" <<<"$5" || exit 1
+    datasource_install "$src" "$dir" "$4"
     exit $?
 fi
 
-# Revoke the ticket before inspection, even when the file is unchanged.
 # Keep the snapshot readable until all recovery checks have passed.
 chmod 0400 -- "$snapshot" || exit 1
 matches_original() {
@@ -407,7 +437,7 @@ if ! matches_original; then
 fi
 matches_original
 REMOTE
-    remote "bash -s -- '$action' '$datasources_dir' '$ds_snapshot' '$ds_before' '/run/siem-influx-alias.lock' '$REMOTE_TIMEOUT' '$alias_name' '$encoded'" <"$work/action"
+    remote "bash -s -- '$action' '$lock' '$ticket' '$REMOTE_TIMEOUT' '$datasources_dir' '$ds_snapshot' '$ds_before' '$alias_name' '$encoded'" <"$work/action"
 }
 
 install_datasource() {
@@ -461,8 +491,8 @@ with open(sys.argv[2], encoding="utf-8") as logs:
             continue
         if fields.get("logger") != "provisioning.datasources" or fields.get("msg") not in messages:
             continue
-        uid = fields["uid"] if "uid" in fields else expected.get(fields.get("name"))
-        missing.discard(uid)
+        if "uid" in fields:
+            missing.discard(fields["uid"])
 sys.exit(2 if missing else 0)
 PYTHON
     fi
@@ -504,6 +534,8 @@ rollback_failed() {
 rollback() {
     printf 'Rolling back: %s\n' "$1" >&2
     local grafana_failed=0
+    locked_remote revoke "echo \"revoked-\$ticket\" >\"\$lock\"" ||
+        rollback_failed 'could not lock and revoke the apply ticket'
     if ((grafana_started)); then
         if ! locked_datasource rollback || ! restart_grafana rollback; then
             grafana_failed=1
@@ -519,13 +551,13 @@ rollback() {
     if ((recreated)); then
         remote "cd '$compose_dir' && docker compose config -q" ||
             rollback_failed 'the restored compose file does not validate'
-        REMOTE_TIMEOUT=180 remote "cd '$compose_dir' && docker compose up -d --no-deps --force-recreate '$service'" ||
+        recreate_influx restore ||
             rollback_failed 'could not recreate the service from the restored compose file'
         wait_for_influx >/dev/null ||
             rollback_failed 'Could not verify InfluxDB database names, mount and measurement counts after rollback'
     fi
     ((grafana_failed == 0)) || rollback_failed "could not verify the datasource or Grafana after rollback (snapshot: $ds_snapshot)"
-    cleanup_snapshot || rollback_failed "could not remove snapshot $ds_snapshot"
+    cleanup_snapshot recover || rollback_failed "could not remove snapshot $ds_snapshot"
     printf '%s\n' 'ROLLED BACK: the compose file is restored and verified by checksum, and InfluxDB answers.' >&2
     exit 1
 }
@@ -533,7 +565,8 @@ rollback() {
 printf '%s\n' 'Step 2: backing up the live compose file.'
 orig_sum=$(remote_sum "$cf") ||
     preflight_fail 'could not checksum the live compose file'
-remote "umask 077 && set -C && [ -f '$cf' ] && [ ! -L '$cf' ] && : > '$bak' && cp -p -- '$cf' '$bak'" ||
+remote "umask 077 && set -C && [ -f '$cf' ] && [ ! -L '$cf' ] && : > '$bak' && cp -p -- '$cf' '$bak' &&
+    chmod 0600 -- '$bak' && [ \"\$(stat -c %a -- '$bak')\" = 600 ]" ||
     preflight_fail 'could not write the backup'
 bak_sum=$(remote_sum "$bak") || preflight_fail 'could not checksum the backup'
 [[ $bak_sum == "$orig_sum" ]] ||
@@ -553,6 +586,9 @@ compose_add_alias "$work/compose.yml" "$service" "$compose_network" "$alias_name
     step_fail 'alias edit failed (unsupported or unexpected compose layout)'
 new_sum=$(sha256sum <"$work/compose.yml")
 new_sum=${new_sum%% *}
+ticket=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]') || step_fail 'could not generate ticket'
+[[ $ticket =~ ^[0-9a-f]{32}$ ]] || step_fail 'invalid ticket'
+locked_remote issue ':' || rollback_failed 'could not acquire the deployment lock and issue ticket'
 touched=1
 replace_compose install "$new_sum" <"$work/compose.yml" ||
     rollback 'could not write the new compose file'
@@ -563,7 +599,7 @@ remote "cd '$compose_dir' && docker compose config -q" ||
 
 printf '%s\n' 'Step 3: recreating only the InfluxDB service.'
 recreated=1
-REMOTE_TIMEOUT=180 remote "cd '$compose_dir' && docker compose up -d --no-deps --force-recreate '$service'" ||
+recreate_influx apply ||
     rollback 'the recreate failed'
 verify_alias || rollback 'the alias check failed'
 
@@ -577,7 +613,7 @@ ds_installed=$(datasource_state) && [[ $ds_installed != NONE ]] ||
 
 printf '%s\n' 'Step 5: restarting Grafana and checking health and logs.'
 restart_grafana apply || rollback 'Grafana verification failed'
-cleanup_snapshot || {
+cleanup_snapshot finish || {
     printf 'Apply verified but could not remove snapshot %s\n' "$ds_snapshot" >&2
     exit 1
 }
