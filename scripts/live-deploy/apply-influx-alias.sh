@@ -6,12 +6,21 @@ set -euo pipefail
 host= key= compose_dir= service= grafana= network= datasources_dir=
 alias_name=siem-influxdb
 mode=plan
-invalid() { printf 'Invalid %s\n' "$1" >&2; exit 1; }
+invalid() {
+    printf 'Invalid %s\n' "$1" >&2
+    exit 1
+}
 while (($#)); do
     case "$1" in
-        --apply) mode=apply; shift ;;
-        --plan) mode=plan; shift ;;
-        --host|--key|--compose-dir|--service|--grafana-container|--network|--datasources-dir|--alias)
+        --apply)
+            mode=apply
+            shift
+            ;;
+        --plan)
+            mode=plan
+            shift
+            ;;
+        --host | --key | --compose-dir | --service | --grafana-container | --network | --datasources-dir | --alias)
             (($# >= 2)) || invalid argument
             case "$1" in
                 --host) host=$2 ;;
@@ -23,7 +32,8 @@ while (($#)); do
                 --datasources-dir) datasources_dir=$2 ;;
                 --alias) alias_name=$2 ;;
             esac
-            shift 2 ;;
+            shift 2
+            ;;
         *) invalid argument ;;
     esac
 done
