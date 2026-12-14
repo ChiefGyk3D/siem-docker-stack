@@ -930,10 +930,12 @@ Set `REMOTE_TIMEOUT` to 1 through 600 seconds (default 60) and
 Both require whole decimal seconds without leading zeros before SSH.
 Recreates and restarts use a separate 180-second timeout.
 
-Point `--datasources-dir` at the exact source of one Grafana mount.
-Preflight records its container destination. Mounting only the parent
-provisioning directory, as in the repository Compose example, fails this
-check. The directory must be neither group- nor world-writable. The installer
+Point `--datasources-dir` at a Grafana mount source or a directory beneath it.
+Use an absolute path without repeated or trailing slashes or `.` or `..` segments.
+Preflight selects the longest matching source and prints the container path.
+With the repository's Compose mount, that path is
+`/etc/grafana/provisioning/datasources`.
+The directory must be neither group- nor world-writable. The installer
 rejects symlinks for the directory and file, and unrelated UIDs in
 `alerting-influx.yml`.
 

@@ -81,8 +81,8 @@ case "$1 $2" in
     case "$tmpl" in
     *Mounts*)
         if [[ $1 == grafana ]]; then
-            [[ $tmpl == *".Source"* && $tmpl == *"${DS%/*}"* ]] || exit 98
-            echo /mounted
+            [[ $tmpl == *"println (json .Source) (json .Destination)"* ]] || exit 98
+            printf '"%s" "/mounted"\n' "${DS%/*}"
         else
             [[ $tmpl == *".Destination"* && $tmpl == *"/var/lib/influxdb"* ]] || exit 98
             echo bind

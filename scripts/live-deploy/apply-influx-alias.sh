@@ -43,6 +43,7 @@ done
 for path in "$key" "$compose_dir" "$datasources_dir"; do
     [[ $path =~ ^/[a-zA-Z0-9_./-]+$ && /$path/ != *'/../'* && /$path/ != *'/./'* ]] || invalid path
 done
+[[ $datasources_dir != */ && $datasources_dir != *//* ]] || invalid path
 [[ -n $compose_network ]] || compose_network=$network
 for name in "$service" "$grafana" "$network" "$alias_name" "$compose_file" "$compose_network"; do
     [[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || invalid name
@@ -90,10 +91,29 @@ mount_type=$(remote "docker inspect -f '{{range .Mounts}}{{if eq .Destination \"
     preflight_fail 'could not inspect InfluxDB mounts'
 [[ $mount_type == volume || $mount_type == bind ]] ||
     preflight_fail '/var/lib/influxdb needs a volume or bind mount'
-ds_dest=$(remote "docker inspect -f '{{range .Mounts}}{{if eq .Source \"${datasources_dir%/}\"}}{{println .Destination}}{{end}}{{end}}' '$grafana'") ||
+# JSON quoting keeps each mount on one line, even for unusual filenames.
+mounts=$(remote "docker inspect -f '{{range .Mounts}}{{println (json .Source) (json .Destination)}}{{end}}' '$grafana'") ||
     preflight_fail 'could not inspect Grafana mounts'
-[[ $ds_dest =~ ^/[a-zA-Z0-9_./-]+$ && /$ds_dest/ != *'/../'* && /$ds_dest/ != *'/./'* ]] ||
-    preflight_fail 'expected one Grafana mount sourced from the datasource directory'
+mount_pair='^"([^"]*)" "(.*)"$'
+best_source='' best_dest=''
+while IFS= read -r mount; do
+    [[ $mount =~ $mount_pair ]] || continue
+    [[ ${BASH_REMATCH[1]} == /* ]] || continue
+    src=${BASH_REMATCH[1]%/}/
+    [[ $datasources_dir/ == "$src"* ]] || continue
+    if ((${#src} > ${#best_source})); then
+        best_source=$src
+        best_dest=${BASH_REMATCH[2]%/}
+    elif [[ $src == "$best_source" ]]; then
+        # A tie is ambiguous unless a longer match supersedes it.
+        best_dest=''
+    fi
+done <<<"$mounts"
+[[ $best_dest =~ ^/[a-zA-Z0-9_./-]+$ && $best_dest != *//* && $best_dest != */ &&
+    /$best_dest/ != *'/../'* && /$best_dest/ != *'/./'* ]] ||
+    preflight_fail 'expected one most specific Grafana mount for the datasource directory'
+ds_dest=$best_dest${datasources_dir#"${best_source%/}"}
+printf 'Preflight: Grafana datasource directory: %s\n' "$ds_dest"
 
 printf '%s\n' 'Preflight: checking that InfluxDB HTTP authentication is off.'
 env_out=$(remote "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' '$cid'") ||

@@ -1,5 +1,6 @@
 """Apply preflight must fail closed and never alter the remote host."""
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -12,7 +13,7 @@ CID = "a" * 64
 OTHER = "b" * 64
 
 FAKE_SSH = """#!/usr/bin/env python3
-import os, sys
+import json, os, sys
 scenario = os.environ['SCENARIO']
 command = sys.argv[-1]
 with open(os.environ['FAKE_SSH_LOG'], 'a') as log:
@@ -27,9 +28,9 @@ elif '[ -f ' in command and '[ ! -L ' in command:
     sys.exit(0)
 elif '.Mounts' in command:
     if 'grafana' in command:
-        assert '.Source' in command and '/example/datasources' in command
-        if scenario != 'wrong_source':
-            print('/provisioned')
+        assert 'println (json .Source) (json .Destination)' in command
+        for source, dest in json.loads(os.environ['MOUNTS']):
+            print(json.dumps(source), json.dumps(dest))
     else:
         assert '.Destination' in command and '/var/lib/influxdb' in command
         if scenario != 'missing_mount':
@@ -63,18 +64,22 @@ else:
 """
 
 
-def run(tmp_path, scenario):
+DS = "/srv/grafana/provisioning/datasources"
+PARENT = ("/srv/grafana/provisioning", "/etc/grafana/provisioning")
+
+
+def run(tmp_path, scenario, mounts=((DS, "/provisioned"),), directory=DS):
     log = tmp_path / "calls"
     ssh = tmp_path / "ssh"
     ssh.write_text(FAKE_SSH)
     ssh.chmod(0o755)
     env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}",
-               FAKE_SSH_LOG=str(log), SCENARIO=scenario, CID=CID, OTHER=OTHER)
+               MOUNTS=json.dumps(mounts), FAKE_SSH_LOG=str(log), SCENARIO=scenario, CID=CID, OTHER=OTHER)
     result = subprocess.run(
         ["bash", str(SCRIPT), "--apply", "--host", "user@example", "--key", "/example/key",
          "--compose-dir", "/example/compose", "--service", "influxdb",
          "--grafana-container", "grafana", "--network", "example-network",
-         "--datasources-dir", "/example/datasources"],
+         "--datasources-dir", directory],
         capture_output=True, text=True, env=env, timeout=20,
     )
     calls = log.read_text().splitlines() if log.exists() else []
@@ -98,13 +103,49 @@ def test_preflight_passes_then_attempts_backup_checksum(tmp_path):
     assert_read_only(calls[:7])
 
 
+@pytest.mark.parametrize("mounts,expected", [
+    ([(DS, "/provisioned")], "/provisioned"),
+    ([PARENT], "/etc/grafana/provisioning/datasources"),
+    ([PARENT, ("/srv/grafana", "/other")], "/etc/grafana/provisioning/datasources"),
+    ([("/srv/grafana", "/other"), PARENT], "/etc/grafana/provisioning/datasources"),
+])
+def test_grafana_container_path(tmp_path, mounts, expected):
+    result, _ = run(tmp_path, "ok", mounts)
+    assert "Preflight passed." in result.stdout
+    assert f"Preflight: Grafana datasource directory: {expected}" in result.stdout.splitlines()
+
+
+@pytest.mark.parametrize("mounts", [
+    [],
+    [("/srv/other", "/other")],
+    [("/srv/grafana/prov", "/other")],
+    [PARENT, (PARENT[0], "/duplicate")],
+    [(PARENT[0], "")],
+    [(PARENT[0], "/bad/../dest")],
+])
+def test_refuse_missing_or_ambiguous_mount(tmp_path, mounts):
+    result, calls = run(tmp_path, "ok", mounts)
+    assert result.returncode != 0
+    assert "PREFLIGHT FAILED" in result.stderr and "Grafana mount" in result.stderr
+    assert "STEP 1 FAILED" in result.stderr
+    assert "Preflight passed." not in result.stdout and "Step 2" not in result.stdout
+    assert calls
+    assert_read_only(calls)
+
+
+@pytest.mark.parametrize("directory", [DS + "/..", DS + "/.", DS + "/", DS + "//sub"])
+def test_refuse_non_normalized_directory_before_ssh(tmp_path, directory):
+    result, calls = run(tmp_path, "ok", directory=directory)
+    assert result.returncode != 0 and "Invalid path" in result.stderr
+    assert not calls
+
+
 def test_own_alias_is_not_a_conflict(tmp_path):
     result, _ = run(tmp_path, "self_owned")
     assert "Preflight passed." in result.stdout
 
 
 @pytest.mark.parametrize("scenario,message", [
-    ("wrong_source", "Grafana mount"),
     ("missing_mount", "/var/lib/influxdb"),
     ("temporary", "/var/lib/influxdb"),
     ("auth_enabled", "not explicitly off"),
