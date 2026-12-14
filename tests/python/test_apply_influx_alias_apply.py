@@ -77,13 +77,14 @@ def assert_read_only(calls):
             assert forbidden not in call, call
 
 
-def test_preflight_passes_then_stops_not_implemented(tmp_path):
+def test_preflight_passes_then_attempts_backup_checksum(tmp_path):
+    # The stub knows only the preflight commands; the first later call fails.
     result, calls = run(tmp_path, "ok")
     assert "Preflight passed." in result.stdout
     assert result.returncode != 0
-    assert "not implemented yet" in result.stderr
-    assert len(calls) == 4
-    assert_read_only(calls)
+    assert len(calls) == 5
+    assert "sha256sum" in calls[4]
+    assert_read_only(calls[:4])
 
 
 def test_own_alias_is_not_a_conflict(tmp_path):
@@ -108,7 +109,7 @@ def test_preflight_refuses_without_remote_writes(tmp_path, scenario, message):
     assert "Preflight passed." not in result.stdout
     assert "PREFLIGHT FAILED" in result.stderr and message in result.stderr
     assert "STEP 1 FAILED" in result.stderr
-    assert "not implemented yet" not in result.stderr
+    assert "Step 2" not in result.stdout
     assert calls
     assert_read_only(calls)
 
