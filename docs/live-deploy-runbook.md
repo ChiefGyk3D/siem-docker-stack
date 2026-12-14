@@ -924,7 +924,18 @@ shared Docker network for `--network`. Add `--compose-network` if the YAML key
 differs. Compose must load the file being edited in `--compose-dir`
 (default `docker-compose.yml`, override with `--compose-file`).
 
-The Compose file must be a regular file. Preflight rejects symlinks.
+Apply needs local Python 3 with PyYAML and remote Bash and `flock`.
+Use a single deploy account. The lock lives in root-owned `/run`, outside
+Grafana provisioning. If the account cannot create files there, have the
+host administrator provision `/run/siem-influx-alias.lock` at boot as a
+regular file owned by the deploy account with mode `0600`. The script
+creates a missing lock with that mode when permitted and refuses symlinks.
+Keep the lock file in place between runs.
+
+The Compose file must be a regular file. The script rejects symlinks at
+preflight, backup, fetch and immediately before each replacement. An attacker
+with write access to the host Compose directory is out of scope. Restrict
+directory writes and avoid concurrent deployments.
 Set `REMOTE_TIMEOUT` to 1 through 600 seconds (default 60) and
 `APPLY_POLL_SLEEP` to 1 through 30 seconds (default 2), or leave them unset.
 Both require whole decimal seconds without leading zeros before SSH.
@@ -933,6 +944,8 @@ Recreates and restarts use a separate 180-second timeout.
 Point `--datasources-dir` at a Grafana mount source or a directory beneath it.
 Use an absolute path without repeated or trailing slashes or `.` or `..` segments.
 Preflight selects the longest matching source and prints the container path.
+It must equal the container's `GF_PATHS_PROVISIONING` plus `/datasources`.
+An unset variable defaults to `/etc/grafana/provisioning`.
 With the repository's Compose mount, that path is
 `/etc/grafana/provisioning/datasources`.
 The directory must be neither group- nor world-writable. The installer
@@ -943,7 +956,9 @@ Apply preflight requires exactly one running InfluxDB service container,
 a volume or bind mount at `/var/lib/influxdb`, exactly one
 `INFLUXDB_HTTP_AUTH_ENABLED=false` setting and no other container named or
 aliased `siem-influxdb` on the network. It records the sorted, nonempty set
-of names from `SHOW DATABASES`. Matching names cannot verify point contents.
+of names from `SHOW DATABASES`, the mount type and source, and the count
+from `SHOW MEASUREMENTS` for each database. These checks cannot verify
+individual points.
 
 #### Plan first
 
@@ -970,21 +985,29 @@ bash scripts/live-deploy/apply-influx-alias.sh --apply \
 ```
 
 1. Run the read-only SSH preflight above.
-2. Back up Compose, verify SHA-256, edit a verified local copy to add the
+2. Create the Compose backup under `umask 077`, preserve metadata with
+   `cp -p`, verify SHA-256, edit a verified local copy to add the
    alias, atomically replace the live file, recheck SHA-256 and run
    `docker compose config -q`.
-3. Force-recreate only InfluxDB. Require the same database names and verify
+3. Force-recreate only InfluxDB. Require the same mount type, mount source
+   and database names. Each measurement count must meet or exceed its
+   preflight value. Verify
    Grafana resolves the alias to exactly the InfluxDB address on the network.
-4. Record the prior datasource SHA-256 and verify a unique snapshot beside
-   the file, or record `NONE` if absent. Render the repository template with
+4. Record the prior datasource SHA-256 or `NONE` for an absent file.
+   Generate and record a random snapshot path locally before SSH so a lost
+   response leaves a known cleanup path. Create it beside the target with
+   noclobber and mode `0600`. Verify the copy by SHA-256 or leave it empty
+   for `NONE`. Install under the remote lock. Render the repository template with
    `http://siem-influxdb:8086`. The installer keeps a separate timestamped
    backup when replacing an existing file. It skips identical writes.
 5. Restart only Grafana even if the file was identical. Compare the installed
    SHA-256 with the file inside Grafana at the recorded mount destination.
    Poll up to 30 times for both `/api/health` database status `ok` and a
-   `provisioning.datasources` log message since this restart matching
+   `provisioning.datasources` log message for each repository datasource
+   since this restart matching
    `inserting datasource from configuration` or
-   `updating datasource from configuration`. Missing evidence triggers
+   `updating datasource from configuration`. Match the exact UID, using
+   the template name only for lines without a UID field. Missing evidence triggers
    rollback, including when the logging level hides those messages.
    Provisioning and alert rule evaluation errors also trigger rollback.
    These checks use no Grafana credentials and cannot verify individual
@@ -998,8 +1021,11 @@ Success prints `Compose alias and Grafana datasource applied and verified.`
 - Compose write, checksum or validation failure restores Compose and verifies
   its checksum without recreating services.
 - Once recreation starts, recovery also validates the restored Compose file,
-  recreates InfluxDB and requires the original database names.
-- Once installation starts, recovery compares the current datasource with
+  recreates InfluxDB and repeats the mount, database and measurement checks.
+- Once installation starts, recovery first takes the same lock with
+  `flock -w` bounded by `REMOTE_TIMEOUT`. A timeout means `ROLLBACK FAILED`.
+  Under the lock it marks the snapshot read-only so a queued install cannot
+  publish later. It then compares the current datasource with
   the recorded state even if SSH lost the install response. If changed, it
   restores the verified snapshot or removes the file for `NONE`. It verifies
   the resulting state, restarts Grafana and checks health and log errors.
@@ -1015,7 +1041,8 @@ For manual recovery, use the remote paths printed by `Backup verified:` and
 `Datasource snapshot:`. Timestamped backups use independent
 `.bak-YYYYMMDDTHHMMSSZ` UTC suffixes. Stop on any mismatch or command failure.
 
-1. If installation began, compare the current datasource with the recorded
+1. If installation began, ensure the remote installer has exited and hold
+   the same lock while you compare the current datasource with the recorded
    state. For changed content, verify the snapshot SHA-256 before restoring
    it to `alerting-influx.yml`, preserving the live owner and mode. Compare
    with `cmp`. For `NONE`, remove only the file this run created and verify
@@ -1025,7 +1052,8 @@ For manual recovery, use the remote paths printed by `Backup verified:` and
    the checksum and run `docker compose config -q`.
 3. If recreation began, run `docker compose up -d --no-deps --force-recreate influxdb`
    and confirm `docker exec "$(docker compose ps -q influxdb)" influx -execute 'SHOW DATABASES'`
-   returns the original set of database names.
+   returns the original set of database names. Verify the mount type and
+   source and compare each database's measurement count with preflight.
 
 #### Verify after apply
 

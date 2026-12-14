@@ -5,6 +5,7 @@ directory. A fake docker and a fake cp sit first on PATH. Nothing touches a
 real host.
 """
 
+import fcntl
 import hashlib
 import os
 import subprocess
@@ -36,21 +37,46 @@ networks:
   example: {}
 """
 
-FAKE_SSH = """#!/usr/bin/env bash
-echo "${@: -1}" >> "$FAKE_LOG/ssh"
+FAKE_SSH = r"""#!/usr/bin/env bash
+umask 022
+cmd=${@: -1}
+echo "$cmd" >> "$FAKE_LOG/ssh"
+lock=$FAKE_LOG/lock
+cmd=${cmd//\/run\/siem-influx-alias.lock/$lock}
+if [[ $SCENARIO == swap_backup && $cmd == *"cp -p"* ||
+      $SCENARIO == swap_replace && $cmd == *"mv -fT"* && ! -L $COMPOSE_FILE ]]; then
+    mv "$COMPOSE_FILE" "$COMPOSE_FILE.original"
+    ln -s "$COMPOSE_FILE.original" "$COMPOSE_FILE"
+fi
+if [[ $SCENARIO == snapshot_disconnect && $cmd == *bak-snapshot-* && $cmd != *"rm -f"* ]]; then
+    bash -c "$cmd" || exit 98
+    touch "$FAKE_LOG/disconnected"
+    exit 255
+fi
+if [[ $SCENARIO == lock_link && ! -L $lock ]]; then ln -s "$DS" "$lock"; fi
+if [[ $SCENARIO == queued && $cmd == "bash -s -- 'install' "* ]]; then
+    cat > "$FAKE_LOG/queued"
+    echo "$cmd" > "$FAKE_LOG/command"
+    exit 255
+fi
+if [[ $SCENARIO == queued && $cmd == "docker restart"* ]]; then
+    bash -c "$(cat "$FAKE_LOG/command")" < "$FAKE_LOG/queued" >/dev/null
+    echo "$?" > "$FAKE_LOG/late_status"
+fi
 if [ "$SCENARIO" = ssh_down ]; then exit 255; fi
-if [[ $SCENARIO == lost* && ${@: -1} == "bash -s -- "* ]]; then
-    bash -c "${@: -1}" || exit 98
+if [[ $SCENARIO == lost* && $cmd == "bash -s -- 'install' "* ]]; then
+    bash -c "$cmd" || exit 98
     cp "$DS" "$FAKE_LOG/installed"
     exit 255
 fi
-exec bash -c "${@: -1}"
+exec bash -c "$cmd"
 """
 
 # Corrupts the Nth copy when asked, otherwise behaves like cp.
 FAKE_CP = """#!/usr/bin/env bash
 n=$(( $(cat "$FAKE_LOG/cp_count" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$FAKE_LOG/cp_count"
+if [[ $n == 1 ]]; then stat -c %a "${@: -1}" > "$FAKE_LOG/mode"; fi
 /bin/cp "$@" || exit $?
 if [ "$n" = "${CORRUPT_CP:-0}" ]; then
     for last; do :; done
@@ -82,10 +108,13 @@ case "$1 $2" in
     *Mounts*)
         if [[ $1 == grafana ]]; then
             [[ $tmpl == *"println (json .Source) (json .Destination)"* ]] || exit 98
-            printf '"%s" "/mounted"\n' "${DS%/*}"
+            printf '"%s" "/mounted/datasources"\n' "${DS%/*}"
         else
             [[ $tmpl == *".Destination"* && $tmpl == *"/var/lib/influxdb"* ]] || exit 98
-            echo bind
+            if [[ $tmpl != *".Source"* ]]; then echo bind
+            elif [[ $(state) == new && $SCENARIO == source_change ]]; then echo 'bind "/other"'
+            elif [[ $(state) == new && $SCENARIO == type_change ]]; then echo 'volume "/data"'
+            else echo 'bind "/data"'; fi
         fi ;;
     *Config.Env*) echo PATH=/bin; echo INFLUXDB_HTTP_AUTH_ENABLED=false ;;
     *StartedAt*) cat "$FAKE_LOG/start" ;;
@@ -122,16 +151,24 @@ case "$1 $2" in
     elif [[ $SCENARIO == delayed && ! -e "$FAKE_LOG/delay" ]]; then
         touch "$FAKE_LOG/delay"
     else
-        echo 'logger=provisioning.datasources level=info msg="inserting datasource from configuration"'
+        msg='logger=provisioning.datasources level=info msg="inserting datasource from configuration"'
+        echo "$msg uid=influxdb-pfsense"
+        case "$SCENARIO" in
+            partial) echo "$msg uid=influxdb-unifi-other" ;;
+            wrong_uid) echo "$msg name=InfluxDB-UniFi-alerts uid=other" ;;
+            *) echo "$msg name=InfluxDB-UniFi-alerts" ;;
+        esac
     fi
     echo 'logger=other level=error msg="unrelated"' ;;
 "exec "*)
     case "$*" in
     *sha256sum*)
-        [[ $2 == grafana && ${@: -1} == /mounted/alerting-influx.yml ]] || exit 98
+        [[ $2 == grafana && ${@: -1} == /mounted/datasources/alerting-influx.yml ]] || exit 98
         if [[ $SCENARIO == stale_file && ! -e "$FAKE_LOG/restoring" ]]; then
             echo stale | sha256sum
         else sha256sum "$DS"; fi ;;
+    *GF_PATHS_PROVISIONING*)
+        if [[ $SCENARIO == wrong_path ]]; then echo /wrong; else echo /mounted; fi ;;
     *api/health*)
         [[ "$2" == grafana ]] || exit 97
         if [[ "$SCENARIO" == timeout && ! -e "$FAKE_LOG/restoring" ]]; then exit 1; fi
@@ -142,6 +179,12 @@ case "$1 $2" in
         if [[ "$SCENARIO" == alias_wrong* ]]; then echo "192.0.2.99 $ALIAS"; exit 0; fi
         if [ "$SCENARIO" = alias_two ]; then echo "$(cur_ip) $ALIAS"; echo "192.0.2.77 $ALIAS"; exit 0; fi
         if has_alias; then echo "$(cur_ip) $ALIAS"; else exit 2; fi ;;
+    *"SHOW MEASUREMENTS"*)
+        [[ $4 == -database && ($5 == siem || $5 == _internal) ]] || exit 98
+        echo name,name
+        echo measurements,first
+        if [[ $(state) == old || $SCENARIO != fewer || $5 != siem ]]; then echo measurements,second; fi
+        if [[ $(state) == new && $5 == _internal ]]; then echo measurements,third; fi ;;
     *influx*)
         echo "name,name"
         if [[ $(state) == new ]]; then
@@ -193,22 +236,36 @@ if [ "$#" = 0 ]; then echo partial; exit 1; fi
 exec /bin/cat "$@"
 """)
         writer.chmod(0o755)
-    for name, body in (("ssh", FAKE_SSH), ("docker", FAKE_DOCKER), ("cp", FAKE_CP),
+    move = """#!/usr/bin/env bash
+if [[ ${@: -1} == "$DS" ]]; then
+    if flock -n "$FAKE_LOG/lock" true; then echo open; else echo locked; fi >> "$FAKE_LOG/locks"
+fi
+exec /bin/mv "$@"
+"""
+    for name, body in (("mv", move), ("ssh", FAKE_SSH), ("docker", FAKE_DOCKER), ("cp", FAKE_CP),
                        ("sleep", "#!/bin/sh\nexit 0\n")):
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", FAKE_LOG=str(log),
                SCENARIO=scenario, DS=str(ds), OLD=OLD, NEW=NEW, OTHER=OTHER, ALIAS=ALIAS,
                COMPOSE_FILE=str(comp / "docker-compose.yml"), CORRUPT_CP=str(corrupt_cp),
-               APPLY_POLL_SLEEP="1", TMPDIR=str(tmp_path))
-    result = subprocess.run(
-        ["bash", str(SCRIPT), "--apply", "--host", "user@example", "--key", "/example/key",
-         "--compose-dir", str(comp), "--service", "influxdb",
-         "--grafana-container", "grafana", "--network", "example-network",
-         "--compose-network", "example",
-         "--datasources-dir", str(ds.parent)],
-        capture_output=True, text=True, env=env, timeout=60,
-    )
+               REMOTE_TIMEOUT="1" if scenario == "busy" else "60", APPLY_POLL_SLEEP="1", TMPDIR=str(tmp_path))
+    if scenario == "busy":
+        lock = (log / "lock").open("x")
+        os.fchmod(lock.fileno(), 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "--apply", "--host", "user@example", "--key", "/example/key",
+             "--compose-dir", str(comp), "--service", "influxdb",
+             "--grafana-container", "grafana", "--network", "example-network",
+             "--compose-network", "example",
+             "--datasources-dir", str(ds.parent)],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+    finally:
+        if scenario == "busy":
+            lock.close()
     docker = (log / "docker").read_text().splitlines() if (log / "docker").exists() else []
     after = target.stat()
     assert (after.st_mode, after.st_uid, after.st_gid) == (before.st_mode, before.st_uid, before.st_gid)
@@ -379,3 +436,59 @@ def test_bad_snapshot_stops_before_install(tmp_path):
     assert (comp / "docker-compose.yml").read_text() == COMPOSE
     assert (tmp_path / "datasources/alerting-influx.yml").read_text() == ORIGINAL
     assert not list((tmp_path / "datasources").glob("*.bak-*"))
+
+
+@pytest.mark.parametrize("scenario", ["source_change", "type_change", "fewer", "partial", "wrong_uid"])
+def test_identity_change_rolls_back(tmp_path, scenario):
+    result, comp, _ = run(tmp_path, scenario)
+    assert result.returncode == 1 and "ROLLED BACK" in result.stderr
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+    assert (tmp_path / "datasources/alerting-influx.yml").read_text() == ORIGINAL
+
+
+def test_wrong_provisioning_path(tmp_path):
+    result, comp, _ = run(tmp_path, "wrong_path")
+    assert "PREFLIGHT FAILED" in result.stderr and not backups(comp)
+
+
+def test_backup_creation_mode(tmp_path):
+    result, comp, _ = run(tmp_path)
+    assert result.returncode == 0
+    assert (tmp_path / "log/mode").read_text().strip() == "600"
+    assert backups(comp)[0].stat().st_mode == (comp / "docker-compose.yml").stat().st_mode
+
+
+@pytest.mark.parametrize("scenario", ["swap_backup", "swap_replace"])
+def test_late_symlink(tmp_path, scenario):
+    result, comp, _ = run(tmp_path, scenario)
+    assert result.returncode != 0 and (comp / "docker-compose.yml").is_symlink()
+    assert (comp / "docker-compose.yml.original").read_text() == COMPOSE
+
+
+def test_snapshot_disconnect(tmp_path):
+    result, _, _ = run(tmp_path, "snapshot_disconnect")
+    assert (tmp_path / "log/disconnected").exists()
+    assert "ROLLED BACK" in result.stderr
+    assert not list((tmp_path / "datasources").glob("*.bak-snapshot-*"))
+
+
+@pytest.mark.parametrize("scenario", ["busy", "lock_link"])
+def test_lock_unavailable(tmp_path, scenario):
+    result, comp, _ = run(tmp_path, scenario)
+    assert result.returncode == 3 and "ROLLBACK FAILED" in result.stderr
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+    assert (tmp_path / "datasources/alerting-influx.yml").read_text() == ORIGINAL
+
+
+def test_locked_replacements(tmp_path):
+    result, _, _ = run(tmp_path, "provisioning")
+    assert "ROLLED BACK" in result.stderr
+    assert (tmp_path / "log/locks").read_text().splitlines() == ["locked", "locked"]
+    assert (tmp_path / "log/lock").stat().st_mode & 0o777 == 0o600
+
+
+def test_queued_install_cannot_publish_after_rollback_check(tmp_path):
+    result, _, _ = run(tmp_path, "queued")
+    assert "ROLLED BACK" in result.stderr
+    assert (tmp_path / "log/late_status").read_text().strip() != "0"
+    assert (tmp_path / "datasources/alerting-influx.yml").read_text() == ORIGINAL

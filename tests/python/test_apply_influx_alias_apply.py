@@ -24,7 +24,7 @@ if 'compose ps -q' in command:
     if scenario == 'no_container':
         sys.exit(0)
     print(os.environ['CID'])
-elif '[ -f ' in command and '[ ! -L ' in command:
+elif '[ -f ' in command and '[ ! -L ' in command and 'sha256sum' not in command:
     sys.exit(0)
 elif '.Mounts' in command:
     if 'grafana' in command:
@@ -34,7 +34,11 @@ elif '.Mounts' in command:
     else:
         assert '.Destination' in command and '/var/lib/influxdb' in command
         if scenario != 'missing_mount':
-            print('tmpfs' if scenario == 'temporary' else 'volume')
+            print('tmpfs' if scenario == 'temporary' else 'volume', '"/data"')
+elif 'GF_PATHS_PROVISIONING' in command:
+    print('/etc/grafana/provisioning')
+elif 'SHOW MEASUREMENTS' in command:
+    print('name,name\\nmeasurements,first')
 elif "range .Config.Env" in command:
     print('PATH=/bin')
     auth = {'auth_enabled': 'true', 'auth_unset': None}.get(scenario, 'false')
@@ -68,7 +72,7 @@ DS = "/srv/grafana/provisioning/datasources"
 PARENT = ("/srv/grafana/provisioning", "/etc/grafana/provisioning")
 
 
-def run(tmp_path, scenario, mounts=((DS, "/provisioned"),), directory=DS):
+def run(tmp_path, scenario, mounts=((DS, "/etc/grafana/provisioning/datasources"),), directory=DS):
     log = tmp_path / "calls"
     ssh = tmp_path / "ssh"
     ssh.write_text(FAKE_SSH)
@@ -98,13 +102,13 @@ def test_preflight_passes_then_attempts_backup_checksum(tmp_path):
     result, calls = run(tmp_path, "ok")
     assert "Preflight passed." in result.stdout
     assert result.returncode != 0
-    assert len(calls) == 8
-    assert "sha256sum" in calls[7]
-    assert_read_only(calls[:7])
+    assert len(calls) == 11
+    assert "sha256sum" in calls[10]
+    assert_read_only(calls[:10])
 
 
 @pytest.mark.parametrize("mounts,expected", [
-    ([(DS, "/provisioned")], "/provisioned"),
+    ([(DS, "/etc/grafana/provisioning/datasources")], "/etc/grafana/provisioning/datasources"),
     ([PARENT], "/etc/grafana/provisioning/datasources"),
     ([PARENT, ("/srv/grafana", "/other")], "/etc/grafana/provisioning/datasources"),
     ([("/srv/grafana", "/other"), PARENT], "/etc/grafana/provisioning/datasources"),
