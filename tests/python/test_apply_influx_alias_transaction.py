@@ -105,6 +105,18 @@ def run(tmp_path, scenario="ok", corrupt_cp=0, compose_text=COMPOSE):
     log.mkdir()
     comp.mkdir()
     (comp / "docker-compose.yml").write_text(compose_text)
+    target = comp / "docker-compose.yml"
+    if os.geteuid() == 0:
+        os.chown(target, 65534, 65534)
+    target.chmod(0o640)
+    before = target.stat()
+    if scenario == "write_fails":
+        writer = bin_dir / "cat"
+        writer.write_text("""#!/bin/sh
+if [ "$#" = 0 ]; then echo partial; exit 1; fi
+exec /bin/cat "$@"
+""")
+        writer.chmod(0o755)
     for name, body in (("ssh", FAKE_SSH), ("docker", FAKE_DOCKER), ("cp", FAKE_CP)):
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
@@ -121,6 +133,8 @@ def run(tmp_path, scenario="ok", corrupt_cp=0, compose_text=COMPOSE):
         capture_output=True, text=True, env=env, timeout=60,
     )
     docker = (log / "docker").read_text().splitlines() if (log / "docker").exists() else []
+    after = target.stat()
+    assert (after.st_mode, after.st_uid, after.st_gid) == (before.st_mode, before.st_uid, before.st_gid)
     return result, comp, docker
 
 
@@ -167,6 +181,18 @@ def test_rollback_itself_failing_prints_rollback_failed(tmp_path):
     assert result.returncode != 0
     assert "ROLLBACK FAILED" in result.stderr
     assert "ROLLED BACK" not in out
+
+
+def test_failed_write_cleans_staging_and_restores_original(tmp_path, live_temps):
+    result, comp, docker = run(tmp_path, "write_fails")
+    assert result.returncode != 0
+    assert "could not write the new compose file" in result.stderr
+    assert "ROLLED BACK" in result.stderr
+    assert (comp / "docker-compose.yml").read_bytes() == COMPOSE.encode()
+    staged, restored = live_temps()
+    assert staged.parent == restored.parent == comp
+    assert set(comp.iterdir()) == {comp / "docker-compose.yml", *backups(comp)}
+    assert not any(c.startswith("compose up") for c in docker)
 
 
 def test_backup_mismatch_stops_before_any_change(tmp_path):

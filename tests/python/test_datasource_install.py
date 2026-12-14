@@ -31,6 +31,7 @@ def test_install_render_and_backup(env):
     target = live / 'alerting-influx.yml'
     old = b'datasources:\n  - uid: influxdb-pfsense\n'
     target.write_bytes(old)
+    target.chmod(0o644)
     result = call('datasource_install', template, live, 'influx-test')
     assert result.returncode == 0, result.stderr
     backup = pathlib.Path(result.stdout.strip().splitlines()[-1])
@@ -95,15 +96,40 @@ def test_refusals(env, tmp_path, case):
     assert (snapshot(live) if live.exists() else None) == before
 
 
-def test_rollback_restore(env):
+def test_rollback_restore(env, live_temps):
     template, live = env
     target = live / 'alerting-influx.yml'
     old = b'datasources:\n  - uid: influxdb-unifi\n# exact bytes\n'
     target.write_bytes(old)
+    if os.geteuid() == 0:
+        os.chown(target, 65534, 65534)
+    target.chmod(0o640)
+    before = target.stat()
     result = call('datasource_install', template, live, 'influx')
+    assert result.returncode == 0, result.stderr
+    installed = target.stat()
     backup = result.stdout.strip().splitlines()[-1]
     assert call('datasource_rollback', live, backup).returncode == 0
     assert target.read_bytes() == old
+    for current in (installed, target.stat()):
+        assert (current.st_mode, current.st_uid, current.st_gid) == (before.st_mode, before.st_uid, before.st_gid)
+    staged, restored = live_temps()
+    assert staged.parent == restored.parent == live
+    assert not staged.exists() and not restored.exists()
+
+
+def test_partial_render_leaves_original(env, tmp_path, live_temps):
+    template, live = env
+    target = live / 'alerting-influx.yml'
+    target.write_bytes(b'datasources: []\n')
+    before = snapshot(live)
+    writer = tmp_path / 'sed'
+    writer.write_text('#!/bin/sh\necho partial\nexit 1\n')
+    writer.chmod(0o755)
+    assert call('datasource_install', template, live, 'influx').returncode != 0
+    staged, = live_temps()
+    assert staged.parent == live
+    assert snapshot(live) == before
 
 
 def test_rollback_new(env):

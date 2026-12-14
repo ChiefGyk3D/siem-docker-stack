@@ -140,6 +140,25 @@ remote_sum() {
     printf '%s\n' "$out"
 }
 
+# Stage and verify on the remote filesystem before publishing either version.
+replace_compose() {
+    local writer='cat >'
+    if [[ $1 == restore ]]; then
+        writer="cp -- '$bak'"
+    fi
+    remote "
+        tmp=\$(mktemp -- '$compose_dir/.$compose_file.XXXXXXXX') || exit 1
+        trap 'rm -f -- \"\$tmp\"' EXIT
+        trap 'exit 1' HUP INT TERM
+        $writer \"\$tmp\" &&
+        sum=\$(sha256sum < \"\$tmp\") &&
+        [ \"\${sum%% *}\" = '$2' ] &&
+        chown --reference='$cf' -- \"\$tmp\" &&
+        chmod --reference='$cf' -- \"\$tmp\" &&
+        mv -fT -- \"\$tmp\" '$cf'
+    "
+}
+
 # Bounded wait until the service container answers a database query.
 # Prints the container id on success.
 wait_for_influx() {
@@ -199,7 +218,7 @@ rollback_failed() {
 rollback() {
     printf 'Rolling back: %s\n' "$1" >&2
     if ((touched)); then
-        remote "cp -p -- '$bak' '$cf.restore' && mv -- '$cf.restore' '$cf'" ||
+        replace_compose restore "$orig_sum" ||
             rollback_failed 'could not copy the backup over the compose file'
         local now
         now=$(remote_sum "$cf") && [[ $now == "$orig_sum" ]] ||
@@ -241,7 +260,7 @@ compose_add_alias "$work/compose.yml" "$service" "$compose_network" "$alias_name
 new_sum=$(sha256sum <"$work/compose.yml")
 new_sum=${new_sum%% *}
 touched=1
-remote "cat > '$cf.new' && mv -- '$cf.new' '$cf'" <"$work/compose.yml" ||
+replace_compose install "$new_sum" <"$work/compose.yml" ||
     rollback 'could not write the new compose file'
 now=$(remote_sum "$cf") && [[ $now == "$new_sum" ]] ||
     rollback 'the written compose file does not match what was sent'

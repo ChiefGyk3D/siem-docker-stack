@@ -8,6 +8,17 @@ _datasource_check_dir() {
     (( (8#$mode & 0022) == 0 ))
 }
 
+_datasource_replace() {
+    local staged=$1 live=$2
+    if [[ -f $live ]]; then
+        chown --reference="$live" -- "$staged" || return 1
+        chmod --reference="$live" -- "$staged" || return 1
+    else
+        chmod 0644 -- "$staged" || return 1
+    fi
+    mv -fT -- "$staged" "$live"
+}
+
 datasource_install() (
     [[ $# == 3 ]] || exit 1
     local src=$1 dir=$2 alias=$3 target tmp='' backup='' created=0
@@ -32,14 +43,13 @@ datasource_install() (
         echo NOCHANGE
         exit 0
     fi
-    chmod 0644 -- "$tmp" || exit 1
     if [[ -f $target ]]; then
         backup=$dir/alerting-influx.yml.bak-$(date -u +%Y%m%dT%H%M%SZ) || exit 1
         (umask 077; set -o noclobber; : > "$backup") || exit 1
         created=1
         cat -- "$target" > "$backup" || exit 1
     fi
-    mv -f -- "$tmp" "$target" || exit 1
+    _datasource_replace "$tmp" "$target" || exit 1
     tmp=''
     created=0
     if [[ -n $backup ]]; then printf '%s\n' "$backup"; fi
@@ -59,9 +69,9 @@ datasource_rollback() (
     [[ -f $backup && ! -L $backup ]] || exit 1
     trap '[[ -z $tmp ]] || rm -f -- "$tmp"' EXIT
     tmp=$(mktemp "$dir/.alerting-influx.yml.XXXXXXXX") || exit 1
-    cat -- "$backup" > "$tmp" && chmod 0644 -- "$tmp" || exit 1
+    cat -- "$backup" >"$tmp" || exit 1
     cmp -s -- "$backup" "$tmp" || exit 1
-    mv -f -- "$tmp" "$target" || exit 1
+    _datasource_replace "$tmp" "$target" || exit 1
     tmp=''
     cmp -s -- "$backup" "$target"
 )
