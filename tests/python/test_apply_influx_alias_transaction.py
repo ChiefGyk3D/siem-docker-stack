@@ -39,6 +39,11 @@ networks:
 FAKE_SSH = """#!/usr/bin/env bash
 echo "${@: -1}" >> "$FAKE_LOG/ssh"
 if [ "$SCENARIO" = ssh_down ]; then exit 255; fi
+if [[ $SCENARIO == lost* && ${@: -1} == "bash -s -- "* ]]; then
+    bash -c "${@: -1}" || exit 98
+    cp "$DS" "$FAKE_LOG/installed"
+    exit 255
+fi
 exec bash -c "${@: -1}"
 """
 
@@ -74,6 +79,14 @@ case "$1 $2" in
 "inspect -f")
     tmpl=$3; shift 3
     case "$tmpl" in
+    *Mounts*)
+        if [[ $1 == grafana ]]; then
+            [[ $tmpl == *".Source"* && $tmpl == *"${DS%/*}"* ]] || exit 98
+            echo /mounted
+        else
+            [[ $tmpl == *".Destination"* && $tmpl == *"/var/lib/influxdb"* ]] || exit 98
+            echo bind
+        fi ;;
     *Config.Env*) echo PATH=/bin; echo INFLUXDB_HTTP_AUTH_ENABLED=false ;;
     *StartedAt*) cat "$FAKE_LOG/start" ;;
     *IPAddress*) cur_ip ;;
@@ -97,16 +110,28 @@ case "$1 $2" in
     [[ "$3" == "$(cat "$FAKE_LOG/start")" && "$4" == grafana ]] || exit 98
     if [ ! -e "$FAKE_LOG/restoring" ]; then
         case "$SCENARIO" in
-            provisioning_corrupt) echo corrupt > "$DS".bak-*; exit 1 ;;
+            provisioning_corrupt) echo corrupt > "$DS".bak-snapshot-*; exit 1 ;;
             provisioning*) echo 'logger=provisioning.datasources level=error msg="Unable to provision"' >&2 ;;
             evaluation) echo 'logger=ngalert.scheduler level=error msg="Failed to evaluate rule"' ;;
             logs_fail) exit 1 ;;
         esac
     fi
-    echo 'logger=provisioning.datasources level=info msg="finished"'
+    if [[ $SCENARIO == no_evidence && ! -e "$FAKE_LOG/restoring" ]]; then
+        echo 'logger=provisioning.datasources level=info msg="finished"'
+        echo 'logger=other level=info msg="inserting datasource from configuration"'
+    elif [[ $SCENARIO == delayed && ! -e "$FAKE_LOG/delay" ]]; then
+        touch "$FAKE_LOG/delay"
+    else
+        echo 'logger=provisioning.datasources level=info msg="inserting datasource from configuration"'
+    fi
     echo 'logger=other level=error msg="unrelated"' ;;
 "exec "*)
     case "$*" in
+    *sha256sum*)
+        [[ $2 == grafana && ${@: -1} == /mounted/alerting-influx.yml ]] || exit 98
+        if [[ $SCENARIO == stale_file && ! -e "$FAKE_LOG/restoring" ]]; then
+            echo stale | sha256sum
+        else sha256sum "$DS"; fi ;;
     *api/health*)
         [[ "$2" == grafana ]] || exit 97
         if [[ "$SCENARIO" == timeout && ! -e "$FAKE_LOG/restoring" ]]; then exit 1; fi
@@ -117,7 +142,16 @@ case "$1 $2" in
         if [[ "$SCENARIO" == alias_wrong* ]]; then echo "192.0.2.99 $ALIAS"; exit 0; fi
         if [ "$SCENARIO" = alias_two ]; then echo "$(cur_ip) $ALIAS"; echo "192.0.2.77 $ALIAS"; exit 0; fi
         if has_alias; then echo "$(cur_ip) $ALIAS"; else exit 2; fi ;;
-    *influx*) echo "name,name"; echo "databases,_internal" ;;
+    *influx*)
+        echo "name,name"
+        if [[ $(state) == new ]]; then
+            echo "databases,_internal"
+            if [[ $SCENARIO == changed_db ]]; then echo databases,other
+            elif [[ $SCENARIO != lost_db ]]; then echo databases,siem; fi
+        else
+            echo databases,siem
+            echo databases,_internal
+        fi ;;
     esac ;;
 *) echo "unexpected docker call: $*" >&2; exit 97 ;;
 esac
@@ -137,7 +171,7 @@ def run(tmp_path, scenario="ok", corrupt_cp=0, compose_text=COMPOSE):
     comp.mkdir()
     ds = tmp_path / "datasources" / "alerting-influx.yml"
     ds.parent.mkdir(mode=0o700)
-    if scenario != "evaluation":
+    if scenario not in ("evaluation", "lost_absent"):
         ds.write_text(RENDERED if scenario.endswith("unchanged") else ORIGINAL)
     if scenario == "install_refused":
         ds.write_text("uid: unrelated\n")
@@ -146,6 +180,11 @@ def run(tmp_path, scenario="ok", corrupt_cp=0, compose_text=COMPOSE):
     if os.geteuid() == 0:
         os.chown(target, 65534, 65534)
     target.chmod(0o640)
+    if scenario == "symlink":
+        target.symlink_to(target.rename(comp / "original.yml"))
+    elif scenario == "directory":
+        target.unlink()
+        target.mkdir()
     before = target.stat()
     if scenario == "write_fails":
         writer = bin_dir / "cat"
@@ -154,13 +193,14 @@ if [ "$#" = 0 ]; then echo partial; exit 1; fi
 exec /bin/cat "$@"
 """)
         writer.chmod(0o755)
-    for name, body in (("ssh", FAKE_SSH), ("docker", FAKE_DOCKER), ("cp", FAKE_CP)):
+    for name, body in (("ssh", FAKE_SSH), ("docker", FAKE_DOCKER), ("cp", FAKE_CP),
+                       ("sleep", "#!/bin/sh\nexit 0\n")):
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", FAKE_LOG=str(log),
                SCENARIO=scenario, DS=str(ds), OLD=OLD, NEW=NEW, OTHER=OTHER, ALIAS=ALIAS,
                COMPOSE_FILE=str(comp / "docker-compose.yml"), CORRUPT_CP=str(corrupt_cp),
-               APPLY_POLL_SLEEP="0", TMPDIR=str(tmp_path))
+               APPLY_POLL_SLEEP="1", TMPDIR=str(tmp_path))
     result = subprocess.run(
         ["bash", str(SCRIPT), "--apply", "--host", "user@example", "--key", "/example/key",
          "--compose-dir", str(comp), "--service", "influxdb",
@@ -188,6 +228,7 @@ def test_happy_path_applies_alias_then_datasource(tmp_path):
     assert backup.read_text() == ORIGINAL
     assert (tmp_path / "log/snapshots").read_text() == RENDERED
     assert "getent hosts" in docker[docker.index("restart grafana") - 1]
+    assert "sha256sum" in docker[-3]
     assert "/api/health" in docker[-2]
     assert docker[-1] == "logs --since 2026-01-01T00:00:01Z grafana"
     assert "ROLLED BACK" not in result.stdout + result.stderr
@@ -204,7 +245,7 @@ def test_happy_path_applies_alias_then_datasource(tmp_path):
 
 
 @pytest.mark.parametrize("scenario", ["config_fails", "recreate_fails", "alias_unresolved",
-                                      "alias_wrong", "alias_two"])
+                                      "alias_wrong", "alias_two", "lost_db", "changed_db"])
 def test_failure_after_edit_rolls_back_and_verifies(tmp_path, scenario):
     result, comp, docker = run(tmp_path, scenario)
     out = result.stdout + result.stderr
@@ -274,7 +315,8 @@ def test_unchanged_still_checks_grafana(tmp_path):
 
 
 @pytest.mark.parametrize("scenario", ["provisioning", "evaluation", "timeout", "logs_fail",
-                                      "provisioning_unchanged", "install_refused", "restart_fails"])
+                                      "provisioning_unchanged", "install_refused", "restart_fails",
+                                      "stale_file", "no_evidence"])
 def test_grafana_failure_restores_before_compose(tmp_path, scenario):
     result, comp, docker = run(tmp_path, scenario)
     assert result.returncode == 1 and "ROLLED BACK" in result.stderr, result.stderr
@@ -297,3 +339,43 @@ def test_failed_grafana_recovery_still_restores_compose(tmp_path, scenario):
     assert result.returncode == 3 and "ROLLBACK FAILED" in result.stderr
     assert (comp / "docker-compose.yml").read_text() == COMPOSE
     assert docker.count("compose up -d --no-deps --force-recreate influxdb") == 2
+
+@pytest.mark.parametrize("scenario", ["symlink", "directory"])
+def test_compose_must_be_regular_before_backup(tmp_path, scenario):
+    result, comp, _ = run(tmp_path, scenario)
+    assert "PREFLIGHT FAILED" in result.stderr and "regular" in result.stderr
+    assert not backups(comp)
+    assert (comp / "docker-compose.yml").is_symlink() == (scenario == "symlink")
+
+
+@pytest.mark.parametrize("scenario", ["lost_existing", "lost_absent"])
+def test_lost_install_response_restores_prior_state(tmp_path, scenario):
+    result, comp, _ = run(tmp_path, scenario)
+    assert (tmp_path / "log/installed").read_text() == RENDERED
+    assert result.returncode == 1 and "ROLLED BACK" in result.stderr
+    ds = tmp_path / "datasources/alerting-influx.yml"
+    assert not ds.exists() if scenario == "lost_absent" else ds.read_text() == ORIGINAL
+    assert not list(ds.parent.glob("*.bak-snapshot-*"))
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+
+
+def test_snapshot_retained_if_recovery_fails(tmp_path):
+    result, _, _ = run(tmp_path, "provisioning_unhealthy")
+    assert result.returncode == 3
+    snapshot, = (tmp_path / "datasources").glob("*.bak-snapshot-*")
+    assert snapshot.read_text() == ORIGINAL
+
+
+def test_waits_for_positive_evidence(tmp_path):
+    result, _, docker = run(tmp_path, "delayed")
+    assert result.returncode == 0
+    assert sum(c.startswith("logs --since") for c in docker) == 2
+
+def test_bad_snapshot_stops_before_install(tmp_path):
+    result, comp, docker = run(tmp_path, corrupt_cp=2)
+    assert result.returncode == 1 and "could not verify datasource snapshot" in result.stderr
+    assert "ROLLED BACK" in result.stderr
+    assert "restart grafana" not in docker
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+    assert (tmp_path / "datasources/alerting-influx.yml").read_text() == ORIGINAL
+    assert not list((tmp_path / "datasources").glob("*.bak-*"))

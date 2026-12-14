@@ -51,13 +51,17 @@ done
 if [[ ${INFLUX_URL-} =~ ^(https?://)?[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?(/.*)?$ ]]; then
     invalid INFLUX_URL
 fi
+REMOTE_TIMEOUT=${REMOTE_TIMEOUT-60}
+poll_sleep=${APPLY_POLL_SLEEP-2}
+[[ $REMOTE_TIMEOUT =~ ^[1-9][0-9]{0,2}$ && $REMOTE_TIMEOUT -le 600 ]] || invalid REMOTE_TIMEOUT
+[[ $poll_sleep =~ ^[1-9][0-9]?$ && $poll_sleep -le 30 ]] || invalid APPLY_POLL_SLEEP
 if [[ $mode == plan ]]; then
-    printf '%s\n' 'Plan: check SSH, compose, alias ownership, authentication, datasource file and database availability.'
-    printf '%s\n' 'Plan: back up and update the compose alias, recreate InfluxDB, and verify connectivity.'
-    printf '%s\n' 'Plan: after alias resolution, back up and install alerting-influx.yml with the alias.'
-    printf '%s\n' 'Plan: restart only Grafana and poll /api/health inside the container up to 30 times.'
-    printf '%s\n' 'Plan: check logs since restart for datasource provisioning and alert rule evaluation errors.'
-    printf '%s\n' 'Plan: on failure restore or remove the changed datasource, restart and verify Grafana, then restore and verify compose.'
+    printf '%s\n' 'Plan: validate REMOTE_TIMEOUT (1-600) and APPLY_POLL_SLEEP (1-30), then check SSH, regular compose file (no symlink), alias ownership, authentication, persistent InfluxDB mount and Grafana datasource mount.'
+    printf '%s\n' 'Plan: back up and update the compose alias, recreate InfluxDB, compare sorted database names and verify connectivity.'
+    printf '%s\n' 'Plan: after alias resolution, verify a SHA-256 snapshot or record absence, then install alerting-influx.yml with the alias.'
+    printf '%s\n' 'Plan: restart only Grafana, verify the mounted file SHA-256 and poll /api/health inside the container up to 30 times.'
+    printf '%s\n' 'Plan: require datasource provisioning evidence since restart and reject provisioning or alert rule evaluation errors.'
+    printf '%s\n' 'Plan: on failure restore or remove the changed datasource, restart and verify Grafana, then restore and verify compose and database names before snapshot cleanup.'
     exit 0
 fi
 # Apply mode, step 1: read-only preflight. Nothing here changes the remote host.
@@ -68,15 +72,28 @@ preflight_fail() {
     exit 1
 }
 remote() {
-    timeout "${REMOTE_TIMEOUT:-60}" ssh -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes \
+    timeout "$REMOTE_TIMEOUT" ssh -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes \
         -o ConnectTimeout=10 -- "$host" "$1"
 }
+
+cf="$compose_dir/$compose_file"
+remote "[ -f '$cf' ] && [ ! -L '$cf' ]" ||
+    preflight_fail 'could not verify a regular, non-symlink compose file over SSH'
 
 printf '%s\n' 'Preflight: locating the InfluxDB container.'
 cid=$(remote "cd '$compose_dir' && docker compose ps -q '$service'") ||
     preflight_fail 'could not list the compose service over SSH'
 [[ $cid =~ ^[0-9a-f]{12,64}$ ]] ||
     preflight_fail "expected exactly one running container for service '$service'"
+
+mount_type=$(remote "docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/var/lib/influxdb\"}}{{println .Type}}{{end}}{{end}}' '$cid'") ||
+    preflight_fail 'could not inspect InfluxDB mounts'
+[[ $mount_type == volume || $mount_type == bind ]] ||
+    preflight_fail '/var/lib/influxdb needs a volume or bind mount'
+ds_dest=$(remote "docker inspect -f '{{range .Mounts}}{{if eq .Source \"${datasources_dir%/}\"}}{{println .Destination}}{{end}}{{end}}' '$grafana'") ||
+    preflight_fail 'could not inspect Grafana mounts'
+[[ $ds_dest =~ ^/[a-zA-Z0-9_./-]+$ && /$ds_dest/ != *'/../'* && /$ds_dest/ != *'/./'* ]] ||
+    preflight_fail 'expected one Grafana mount sourced from the datasource directory'
 
 printf '%s\n' 'Preflight: checking that InfluxDB HTTP authentication is off.'
 env_out=$(remote "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' '$cid'") ||
@@ -108,10 +125,17 @@ done <<<"$holders"
 printf '%s\n' 'Preflight: checking that InfluxDB answers a database query.'
 dbs=$(remote "docker exec '$cid' influx -execute 'SHOW DATABASES' -format csv") ||
     preflight_fail 'the database query failed'
-db_header=$(head -n 1 <<<"$dbs")
-db_rows=$(tail -n +2 <<<"$dbs" | grep -c . || true)
-[[ $db_header == 'name,name' && $db_rows -ge 1 ]] ||
-    preflight_fail 'the database query returned no databases'
+# Keep the CSV encoding of each name, including any quoted commas.
+database_names() {
+    awk '
+        NR == 1 { if ($0 != "name,name") exit 1; next }
+        !/^databases,.+/ { exit 1 }
+        { print substr($0, 11) }
+        END { if (NR < 2) exit 1 }
+    ' | LC_ALL=C sort -u
+}
+db_before=$(database_names <<<"$dbs") ||
+    preflight_fail 'the database query returned no databases or invalid rows'
 
 printf '%s\n' 'Preflight passed.'
 
@@ -119,10 +143,7 @@ printf '%s\n' 'Preflight passed.'
 script_dir=$(dirname "${BASH_SOURCE[0]}")
 # shellcheck source=lib-compose-alias.sh
 source "$script_dir/lib-compose-alias.sh"
-poll_sleep=${APPLY_POLL_SLEEP:-2}
-[[ $poll_sleep =~ ^[0-9]+$ ]] || invalid APPLY_POLL_SLEEP
 poll_max=30
-cf="$compose_dir/$compose_file"
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 bak="$cf.bak-$ts"
 work=$(mktemp -d "${TMPDIR:-/tmp}/apply-influx-alias.XXXXXX") ||
@@ -164,12 +185,12 @@ replace_compose() {
 # Bounded wait until the service container answers a database query.
 # Prints the container id on success.
 wait_for_influx() {
-    local i id
+    local i id names
     for ((i = 0; i < poll_max; i++)); do
         if id=$(remote "cd '$compose_dir' && docker compose ps -q '$service'") &&
             [[ $id =~ ^[0-9a-f]{12,64}$ ]] &&
             remote "docker exec '$id' influx -execute 'SHOW DATABASES' -format csv" >"$work/dbs" 2>/dev/null &&
-            [[ $(head -n 1 "$work/dbs") == 'name,name' ]]; then
+            names=$(database_names <"$work/dbs") && [[ $names == "$db_before" ]]; then
             printf '%s\n' "$id"
             return 0
         fi
@@ -183,7 +204,7 @@ wait_for_influx() {
 verify_alias() {
     local i id addrs want
     id=$(wait_for_influx) || {
-        printf '%s\n' 'InfluxDB did not answer after the recreate.' >&2
+        printf '%s\n' 'InfluxDB did not return the original database names after the recreate.' >&2
         return 1
     }
     want=$(remote "docker inspect -f '{{(index .NetworkSettings.Networks \"$network\").IPAddress}}' '$id'") || return 1
@@ -214,7 +235,7 @@ verify_alias() {
 ds_lib="$script_dir/lib-datasource-install.sh"
 template="$script_dir/../../docker/grafana/provisioning/datasources/alerting-influx.yml"
 ds_target="$datasources_dir/alerting-influx.yml"
-ds_backup=NOCHANGE
+ds_snapshot=NONE
 ds_before=
 grafana_started=0
 
@@ -232,8 +253,27 @@ datasource_state() {
     printf '%s\n' "$sum"
 }
 
+snapshot_datasource() {
+    local path sum
+    if [[ $ds_before != NONE ]]; then
+        path=$(remote "bash -c '
+            source /dev/stdin && _datasource_check_dir \"\$1\" || exit 1
+            mktemp -- \"\$2.bak-snapshot-XXXXXXXX\"
+        ' bash '$datasources_dir' '$ds_target'" <"$ds_lib") || return 1
+        [[ ${path##*-} =~ ^[a-zA-Z0-9]{8}$ && ${path%-*} == "$ds_target.bak-snapshot" ]] || return 1
+        ds_snapshot=$path
+        remote "cp -T -- '$ds_target' '$ds_snapshot'" || return 1
+        sum=$(remote_sum "$ds_snapshot") && [[ $sum == "$ds_before" ]] || return 1
+    fi
+    printf 'Datasource snapshot: %s (sha256 %s)\n' "$ds_snapshot" "$ds_before"
+}
+
+cleanup_snapshot() {
+    [[ $ds_snapshot == NONE ]] || remote "rm -f -- '$ds_snapshot'"
+}
+
 install_datasource() {
-    local result encoded
+    local result encoded ds_backup=NOCHANGE
     # Keep YAML (including Grafana environment references) out of shell syntax.
     encoded=$(base64 <"$template") || return 1
     cat "$ds_lib" >"$work/install" || return 1
@@ -260,11 +300,12 @@ REMOTE
 
 restore_datasource() {
     local now
-    if [[ $ds_backup != NOCHANGE ]]; then
-        if [[ $ds_backup != NONE ]]; then
-            now=$(remote_sum "$ds_backup") && [[ $now == "$ds_before" ]] || return 1
+    now=$(datasource_state) || return 1
+    if [[ $now != "$ds_before" ]]; then
+        if [[ $ds_snapshot != NONE ]]; then
+            now=$(remote_sum "$ds_snapshot") && [[ $now == "$ds_before" ]] || return 1
         fi
-        remote "bash -c 'source /dev/stdin && datasource_rollback \"\$1\" \"\$2\"' bash '$datasources_dir' '$ds_backup'" <"$ds_lib" || return 1
+        remote "bash -c 'source /dev/stdin && datasource_rollback \"\$1\" \"\$2\"' bash '$datasources_dir' '$ds_snapshot'" <"$ds_lib" || return 1
     fi
     now=$(datasource_state) && [[ $now == "$ds_before" ]]
 }
@@ -273,32 +314,41 @@ restore_datasource() {
 # Grafana logs off the terminal, including messages on container stderr.
 check_grafana_logs() {
     local since=$1
+    local evidence='(^|[[:space:]{,])"?logger"?[=:][[:space:]]*"?provisioning[.]datasources"?[[:space:],].*"?msg"?[=:][[:space:]]*"(inserting|updating) datasource from configuration"'
     local failure='(^|[^[:alnum:]_])(error|failed|failure|fatal)([^[:alnum:]_]|$)'
     local context='provision.*data[ _-]?source|data[ _-]?source.*provision|(alert|rule).*evaluat|evaluat.*(alert|rule)'
     remote "docker logs --since '$since' '$grafana' 2>&1" >"$work/grafana.log" || return 1
     awk -v failure="$failure" -v context="$context" '
         { line = tolower($0) }
         line ~ failure && line ~ context { exit 1 }
-    ' "$work/grafana.log"
+    ' "$work/grafana.log" || return 1
+    if [[ $2 == apply ]]; then
+        grep -Eq "$evidence" "$work/grafana.log" || return 2
+    fi
 }
 
 restart_grafana() {
-    local i since
+    local i since inside
     REMOTE_TIMEOUT=180 remote "docker restart '$grafana'" >/dev/null || return 1
     since=$(remote "docker inspect -f '{{.State.StartedAt}}' '$grafana'") || return 1
     [[ $since =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]] || return 1
+    if [[ $1 == apply ]]; then
+        inside=$(remote "docker exec '$grafana' sha256sum '$ds_dest/alerting-influx.yml'") || return 1
+        [[ ${inside%% *} == "$ds_installed" ]] || return 1
+    fi
     for ((i = 0; i < poll_max; i++)); do
         if remote "docker exec '$grafana' wget -q -T 3 -O - http://localhost:3000/api/health" >"$work/health" 2>/dev/null &&
             grep -Eq '"database"[[:space:]]*:[[:space:]]*"ok"' "$work/health"; then
-            check_grafana_logs "$since" || {
+            if check_grafana_logs "$since" "$1"; then
+                return 0
+            elif [[ $? != 2 ]]; then
                 printf '%s\n' 'Grafana log check failed after restart.' >&2
                 return 1
-            }
-            return 0
+            fi
         fi
         sleep "$poll_sleep"
     done
-    printf '%s\n' 'Grafana health check timed out.' >&2
+    printf '%s\n' 'Grafana health or datasource provisioning timed out.' >&2
     return 1
 }
 
@@ -315,7 +365,7 @@ rollback() {
     local grafana_failed=0
     if ((grafana_started)); then
         restore_datasource || grafana_failed=1
-        restart_grafana || grafana_failed=1
+        restart_grafana rollback || grafana_failed=1
     fi
     if ((touched)); then
         replace_compose restore "$orig_sum" ||
@@ -330,9 +380,10 @@ rollback() {
         REMOTE_TIMEOUT=180 remote "cd '$compose_dir' && docker compose up -d --no-deps --force-recreate '$service'" ||
             rollback_failed 'could not recreate the service from the restored compose file'
         wait_for_influx >/dev/null ||
-            rollback_failed 'InfluxDB does not answer after the rollback recreate'
+            rollback_failed 'InfluxDB did not return the original database names after rollback'
     fi
-    ((grafana_failed == 0)) || rollback_failed "could not verify the datasource or Grafana after rollback (backup: $ds_backup)"
+    ((grafana_failed == 0)) || rollback_failed "could not verify the datasource or Grafana after rollback (snapshot: $ds_snapshot)"
+    cleanup_snapshot || rollback_failed "could not remove snapshot $ds_snapshot"
     printf '%s\n' 'ROLLED BACK: the compose file is restored and verified by checksum, and InfluxDB answers.' >&2
     exit 1
 }
@@ -375,10 +426,17 @@ REMOTE_TIMEOUT=180 remote "cd '$compose_dir' && docker compose up -d --no-deps -
 verify_alias || rollback 'the alias check failed'
 
 printf '%s\n' 'Step 4: installing the Grafana alerting datasource.'
-grafana_started=1
 ds_before=$(datasource_state) || rollback 'could not inspect the datasource'
+snapshot_datasource || rollback 'could not verify datasource snapshot'
+grafana_started=1
 install_datasource || rollback 'datasource install failed'
+ds_installed=$(datasource_state) && [[ $ds_installed != NONE ]] ||
+    rollback 'could not checksum installed datasource'
 
 printf '%s\n' 'Step 5: restarting Grafana and checking health and logs.'
-restart_grafana || rollback 'Grafana verification failed'
+restart_grafana apply || rollback 'Grafana verification failed'
+cleanup_snapshot || {
+    printf 'Apply verified but could not remove snapshot %s\n' "$ds_snapshot" >&2
+    exit 1
+}
 printf '%s\n' 'Compose alias and Grafana datasource applied and verified.'

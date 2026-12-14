@@ -924,14 +924,24 @@ shared Docker network for `--network`. Add `--compose-network` if the YAML key
 differs. Compose must load the file being edited in `--compose-dir`
 (default `docker-compose.yml`, override with `--compose-file`).
 
-Point `--datasources-dir` at Grafana's mounted provisioning directory for
-datasources. It must be neither group- nor world-writable. The installer rejects symlinks for
-the directory and file, and unrelated UIDs in `alerting-influx.yml`.
+The Compose file must be a regular file. Preflight rejects symlinks.
+Set `REMOTE_TIMEOUT` to 1 through 600 seconds (default 60) and
+`APPLY_POLL_SLEEP` to 1 through 30 seconds (default 2), or leave them unset.
+Both require whole decimal seconds without leading zeros before SSH.
+Recreates and restarts use a separate 180-second timeout.
 
-Apply preflight requires exactly one running InfluxDB service container, exactly
-one `INFLUXDB_HTTP_AUTH_ENABLED=false` setting, no other container named or
-aliased `siem-influxdb` on the network, and at least one row from `SHOW DATABASES`.
-It does not check individual database names.
+Point `--datasources-dir` at the exact source of one Grafana mount.
+Preflight records its container destination. Mounting only the parent
+provisioning directory, as in the repository Compose example, fails this
+check. The directory must be neither group- nor world-writable. The installer
+rejects symlinks for the directory and file, and unrelated UIDs in
+`alerting-influx.yml`.
+
+Apply preflight requires exactly one running InfluxDB service container,
+a volume or bind mount at `/var/lib/influxdb`, exactly one
+`INFLUXDB_HTTP_AUTH_ENABLED=false` setting and no other container named or
+aliased `siem-influxdb` on the network. It records the sorted, nonempty set
+of names from `SHOW DATABASES`. Matching names cannot verify point contents.
 
 #### Plan first
 
@@ -961,14 +971,22 @@ bash scripts/live-deploy/apply-influx-alias.sh --apply \
 2. Back up Compose, verify SHA-256, edit a verified local copy to add the
    alias, atomically replace the live file, recheck SHA-256 and run
    `docker compose config -q`.
-3. Force-recreate only InfluxDB, wait for a database query and require Grafana
-   to resolve the alias to exactly the InfluxDB address on the shared network.
-4. Record the prior datasource checksum or absence. Render the repository
-   template with `http://siem-influxdb:8086`, backing up an existing file
-   before replacing it. Skip the write if identical.
-5. Restart only Grafana even if the file was identical. Poll `/api/health`
-   inside Grafana up to 30 times for database status `ok`, then check logs
-   since restart for datasource provisioning and alert rule evaluation errors.
+3. Force-recreate only InfluxDB. Require the same database names and verify
+   Grafana resolves the alias to exactly the InfluxDB address on the network.
+4. Record the prior datasource SHA-256 and verify a unique snapshot beside
+   the file, or record `NONE` if absent. Render the repository template with
+   `http://siem-influxdb:8086`. The installer keeps a separate timestamped
+   backup when replacing an existing file. It skips identical writes.
+5. Restart only Grafana even if the file was identical. Compare the installed
+   SHA-256 with the file inside Grafana at the recorded mount destination.
+   Poll up to 30 times for both `/api/health` database status `ok` and a
+   `provisioning.datasources` log message since this restart matching
+   `inserting datasource from configuration` or
+   `updating datasource from configuration`. Missing evidence triggers
+   rollback, including when the logging level hides those messages.
+   Provisioning and alert rule evaluation errors also trigger rollback.
+   These checks use no Grafana credentials and cannot verify individual
+   datasource queries.
 
 Success prints `Compose alias and Grafana datasource applied and verified.`
 
@@ -977,31 +995,35 @@ Success prints `Compose alias and Grafana datasource applied and verified.`
 - Preflight, backup, fetch or local edit failure leaves both live files intact.
 - Compose write, checksum or validation failure restores Compose and verifies
   its checksum without recreating services.
-- Once recreation starts, a recreate, query or alias failure also triggers
-  validation of the restored Compose file, InfluxDB recreation and a query check.
-- From datasource inspection onward, including restart, health or log failure,
-  recovery first attempts to restore the previous datasource, remove a newly
-  installed file or verify unchanged content. It restarts and checks Grafana,
-  then attempts Compose and InfluxDB recovery even if Grafana recovery failed.
+- Once recreation starts, recovery also validates the restored Compose file,
+  recreates InfluxDB and requires the original database names.
+- Once installation starts, recovery compares the current datasource with
+  the recorded state even if SSH lost the install response. If changed, it
+  restores the verified snapshot or removes the file for `NONE`. It verifies
+  the resulting state, restarts Grafana and checks health and log errors.
+  The previous configuration may have no datasource to provision. Compose
+  and InfluxDB recovery still run if Grafana recovery fails.
 
-`ROLLED BACK` exits 1. `ROLLBACK FAILED` exits 3 and means recovery could not
-be verified. The host may be inconsistent. Stop and inspect before retrying.
+The script removes the temporary snapshot only after verified apply or
+verified recovery. A cleanup error after verified apply exits 1 and leaves
+the applied changes in place. `ROLLED BACK` exits 1. `ROLLBACK FAILED` exits
+3 and means recovery could not be verified. Stop and inspect before retrying.
 
 For manual recovery, use the remote paths printed by `Backup verified:` and
-`Datasource backup:`. Backups sit beside their originals with independent
+`Datasource snapshot:`. Timestamped backups use independent
 `.bak-YYYYMMDDTHHMMSSZ` UTC suffixes. Stop on any mismatch or command failure.
 
-1. If step 4 began, restore the matching backup contents to `alerting-influx.yml`,
-   preserving the live owner and mode. Compare with `cmp`. For `NONE`, remove
-   only the file this run created. For `NOCHANGE`, leave it alone. If the
-   install response was lost, establish the prior state before changing anything.
-   Run `docker restart grafana` and repeat the health and log checks.
+1. If installation began, compare the current datasource with the recorded
+   state. For changed content, verify the snapshot SHA-256 before restoring
+   it to `alerting-influx.yml`, preserving the live owner and mode. Compare
+   with `cmp`. For `NONE`, remove only the file this run created and verify
+   absence. Run `docker restart grafana` and repeat the recovery checks.
 2. In the remote Compose directory, verify the backup against the printed
    SHA-256 with `sha256sum`. Copy it over the live file with `cp -p`, recheck
    the checksum and run `docker compose config -q`.
 3. If recreation began, run `docker compose up -d --no-deps --force-recreate influxdb`
    and confirm `docker exec "$(docker compose ps -q influxdb)" influx -execute 'SHOW DATABASES'`
-   returns databases.
+   returns the original set of database names.
 
 #### Verify after apply
 

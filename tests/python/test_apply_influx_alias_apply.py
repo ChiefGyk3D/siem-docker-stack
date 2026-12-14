@@ -23,6 +23,17 @@ if 'compose ps -q' in command:
     if scenario == 'no_container':
         sys.exit(0)
     print(os.environ['CID'])
+elif '[ -f ' in command and '[ ! -L ' in command:
+    sys.exit(0)
+elif '.Mounts' in command:
+    if 'grafana' in command:
+        assert '.Source' in command and '/example/datasources' in command
+        if scenario != 'wrong_source':
+            print('/provisioned')
+    else:
+        assert '.Destination' in command and '/var/lib/influxdb' in command
+        if scenario != 'missing_mount':
+            print('tmpfs' if scenario == 'temporary' else 'volume')
 elif "range .Config.Env" in command:
     print('PATH=/bin')
     auth = {'auth_enabled': 'true', 'auth_unset': None}.get(scenario, 'false')
@@ -82,9 +93,9 @@ def test_preflight_passes_then_attempts_backup_checksum(tmp_path):
     result, calls = run(tmp_path, "ok")
     assert "Preflight passed." in result.stdout
     assert result.returncode != 0
-    assert len(calls) == 5
-    assert "sha256sum" in calls[4]
-    assert_read_only(calls[:4])
+    assert len(calls) == 8
+    assert "sha256sum" in calls[7]
+    assert_read_only(calls[:7])
 
 
 def test_own_alias_is_not_a_conflict(tmp_path):
@@ -93,6 +104,9 @@ def test_own_alias_is_not_a_conflict(tmp_path):
 
 
 @pytest.mark.parametrize("scenario,message", [
+    ("wrong_source", "Grafana mount"),
+    ("missing_mount", "/var/lib/influxdb"),
+    ("temporary", "/var/lib/influxdb"),
     ("auth_enabled", "not explicitly off"),
     ("auth_unset", "not set exactly once"),
     ("auth_twice", "not set exactly once"),

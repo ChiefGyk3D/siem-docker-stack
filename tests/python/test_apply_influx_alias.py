@@ -32,6 +32,7 @@ def test_plan_never_calls_ssh(tmp_path):
     assert not marker.exists()
     assert "plan" in result.stdout.lower()
     for step in ("alerting-influx.yml", "restart only Grafana", "/api/health",
+                 "snapshot", "mount", "symlink", "database names", "SHA-256",
                  "provisioning", "rule evaluation", "restore", "compose"):
         assert step in result.stdout
 
@@ -106,3 +107,20 @@ def test_compose_refuses_without_changes(tmp_path, content, service, network, al
     assert result.returncode == 1
     assert len(result.stderr.splitlines()) == 1
     assert after == content
+
+@pytest.mark.parametrize("name,limit", [("REMOTE_TIMEOUT", 600), ("APPLY_POLL_SLEEP", 30)])
+@pytest.mark.parametrize("value", ["", "0", "-1", "1.5", "1s", "9" * 40, "over"])
+def test_invalid_bounds_before_ssh(tmp_path, name, limit, value):
+    result, marker = invoke(tmp_path, "--apply", environment={
+        name: str(limit + 1) if value == "over" else value,
+    })
+    assert result.returncode and name in result.stderr
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("timeout,delay", [("1", "1"), ("600", "30")])
+def test_valid_bounds_reach_ssh(tmp_path, timeout, delay):
+    _, marker = invoke(tmp_path, "--apply", environment={
+        "REMOTE_TIMEOUT": timeout, "APPLY_POLL_SLEEP": delay,
+    })
+    assert marker.exists()
