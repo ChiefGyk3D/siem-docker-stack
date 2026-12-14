@@ -906,3 +906,115 @@ project's server. The live deploy script generates its own file and preserves an
 existing Twingate datasource. Set `INFLUX_URL` only to explicitly override the
 variable URL in the generated file. The script does not set
 `INFLUXDB_ALERTING_URL`. Do not provision both copies of the same UIDs.
+
+### Apply the InfluxDB alias to a live stack
+
+Grafana alert datasources need the stable Docker alias `siem-influxdb` because
+a container IP can change on recreation. The live Compose file may differ from
+the repository copy. The script edits the live file in place to keep local changes.
+
+#### Prerequisites
+
+Run from the repository root. Adjust the examples for all seven required flags
+as needed. The `--host` account needs noninteractive SSH access with the absolute
+local `--key` path (passed to `ssh -i`), Docker Compose access and permission to
+replace files in both absolute remote directories. Use the Compose service name
+for `--service`, the running container name for `--grafana-container` and their
+shared Docker network for `--network`. Add `--compose-network` if the YAML key
+differs. Compose must load the file being edited in `--compose-dir`
+(default `docker-compose.yml`, override with `--compose-file`).
+
+Point `--datasources-dir` at Grafana's mounted provisioning directory for
+datasources. It must be neither group- nor world-writable. The installer rejects symlinks for
+the directory and file, and unrelated UIDs in `alerting-influx.yml`.
+
+Apply preflight requires exactly one running InfluxDB service container, exactly
+one `INFLUXDB_HTTP_AUTH_ENABLED=false` setting, no other container named or
+aliased `siem-influxdb` on the network, and at least one row from `SHOW DATABASES`.
+It does not check individual database names.
+
+#### Plan first
+
+```bash
+bash scripts/live-deploy/apply-influx-alias.sh --plan \
+  --host deploy@siem-example --key /home/deploy/.ssh/siem \
+  --compose-dir /srv/siem --service influxdb \
+  --grafana-container grafana --network siem-net \
+  --datasources-dir /srv/siem/grafana/provisioning/datasources
+```
+
+Plan is the default. It validates arguments locally and prints six `Plan:` lines
+covering preflight, Compose changes, datasource installation, Grafana restart
+and health, log checks and rollback. It makes no SSH connection or live checks.
+
+#### Apply
+
+```bash
+bash scripts/live-deploy/apply-influx-alias.sh --apply \
+  --host deploy@siem-example --key /home/deploy/.ssh/siem \
+  --compose-dir /srv/siem --service influxdb \
+  --grafana-container grafana --network siem-net \
+  --datasources-dir /srv/siem/grafana/provisioning/datasources
+```
+
+1. Run the read-only SSH preflight above.
+2. Back up Compose, verify SHA-256, edit a verified local copy to add the
+   alias, atomically replace the live file, recheck SHA-256 and run
+   `docker compose config -q`.
+3. Force-recreate only InfluxDB, wait for a database query and require Grafana
+   to resolve the alias to exactly the InfluxDB address on the shared network.
+4. Record the prior datasource checksum or absence. Render the repository
+   template with `http://siem-influxdb:8086`, backing up an existing file
+   before replacing it. Skip the write if identical.
+5. Restart only Grafana even if the file was identical. Poll `/api/health`
+   inside Grafana up to 30 times for database status `ok`, then check logs
+   since restart for datasource provisioning and alert rule evaluation errors.
+
+Success prints `Compose alias and Grafana datasource applied and verified.`
+
+#### Rollback
+
+- Preflight, backup, fetch or local edit failure leaves both live files intact.
+- Compose write, checksum or validation failure restores Compose and verifies
+  its checksum without recreating services.
+- Once recreation starts, a recreate, query or alias failure also triggers
+  validation of the restored Compose file, InfluxDB recreation and a query check.
+- From datasource inspection onward, including restart, health or log failure,
+  recovery first attempts to restore the previous datasource, remove a newly
+  installed file or verify unchanged content. It restarts and checks Grafana,
+  then attempts Compose and InfluxDB recovery even if Grafana recovery failed.
+
+`ROLLED BACK` exits 1. `ROLLBACK FAILED` exits 3 and means recovery could not
+be verified. The host may be inconsistent. Stop and inspect before retrying.
+
+For manual recovery, use the remote paths printed by `Backup verified:` and
+`Datasource backup:`. Backups sit beside their originals with independent
+`.bak-YYYYMMDDTHHMMSSZ` UTC suffixes. Stop on any mismatch or command failure.
+
+1. If step 4 began, restore the matching backup contents to `alerting-influx.yml`,
+   preserving the live owner and mode. Compare with `cmp`. For `NONE`, remove
+   only the file this run created. For `NOCHANGE`, leave it alone. If the
+   install response was lost, establish the prior state before changing anything.
+   Run `docker restart grafana` and repeat the health and log checks.
+2. In the remote Compose directory, verify the backup against the printed
+   SHA-256 with `sha256sum`. Copy it over the live file with `cp -p`, recheck
+   the checksum and run `docker compose config -q`.
+3. If recreation began, run `docker compose up -d --no-deps --force-recreate influxdb`
+   and confirm `docker exec "$(docker compose ps -q influxdb)" influx -execute 'SHOW DATABASES'`
+   returns databases.
+
+#### Verify after apply
+
+From the remote Compose directory, compare the single distinct address from
+Grafana with the current InfluxDB address. They must match.
+
+```bash
+docker exec grafana getent hosts siem-influxdb
+docker inspect -f '{{(index .NetworkSettings.Networks "siem-net").IPAddress}}' \
+  "$(docker compose ps -q influxdb)"
+```
+
+Wait a full evaluation interval for each affected pfSense and UniFi rule.
+In Grafana, confirm each rule's last evaluation advances past the restart
+and its health is OK. The startup log check alone cannot confirm a scheduled
+evaluation ran.
