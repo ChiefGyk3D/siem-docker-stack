@@ -8,6 +8,7 @@ real host.
 import fcntl
 import hashlib
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -50,7 +51,7 @@ if [[ $SCENARIO == swap_backup && $cmd == *"cp -p"* ||
 fi
 if [[ $SCENARIO == late_* && ! -e $FAKE_LOG/command ]]; then
     case "$SCENARIO:$cmd" in
-        late_replace:*"mv -fT"*|late_recreate:*"docker compose up"*|late_snapshot:*bak-snapshot-*)
+        late_restart:*"docker restart"*|late_replace:*"mv -fT"*|late_recreate:*"docker compose up"*|late_snapshot:*bak-snapshot-*)
             cat > "$FAKE_LOG/queued"
             printf '%s' "$cmd" > "$FAKE_LOG/command"
             exit 255 ;;
@@ -67,7 +68,7 @@ if [[ $SCENARIO == queued && $cmd == "bash -s -- 'install' "* ]]; then
     echo "$cmd" > "$FAKE_LOG/command"
     exit 255
 fi
-if [[ $SCENARIO == queued && $cmd == "docker restart"* ]]; then
+if [[ $SCENARIO == queued && $cmd == *"docker restart"* ]]; then
     bash -c "$(cat "$FAKE_LOG/command")" < "$FAKE_LOG/queued" >/dev/null
     echo "$?" > "$FAKE_LOG/late_status"
 fi
@@ -144,6 +145,7 @@ case "$1 $2" in
         done ;;
     esac ;;
 "restart grafana")
+    if flock -n "$FAKE_LOG/lock" true; then echo open; else echo locked; fi >> "$FAKE_LOG/restart_locks"
     if [ -e "$FAKE_LOG/start" ]; then
         echo 2026-01-01T00:00:02Z > "$FAKE_LOG/start"
         touch "$FAKE_LOG/restoring"
@@ -223,12 +225,15 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def run(tmp_path, scenario="ok", corrupt_cp=0, compose_text=COMPOSE):
+def run(tmp_path, scenario="ok", corrupt_cp=0, compose_text=COMPOSE, lock_content=None):
     bin_dir = tmp_path / "bin"
     log = tmp_path / "log"
     comp = tmp_path / "compose"
     bin_dir.mkdir()
     log.mkdir()
+    if lock_content is not None:
+        (log / "lock").write_bytes(lock_content)
+        (log / "lock").chmod(0o600)
     comp.mkdir()
     ds = tmp_path / "datasources" / "alerting-influx.yml"
     ds.parent.mkdir(mode=0o700)
@@ -514,11 +519,11 @@ def test_late_work_refused_after_rollback(tmp_path, scenario):
     }[scenario]
 
 
-@pytest.mark.parametrize("operation", ["move", "up", "copy", "remove"])
+@pytest.mark.parametrize("operation", ["move", "up", "copy", "remove", "restart"])
 def test_mutations_hold_lock(tmp_path, operation):
     result, _, _ = run(tmp_path, "provisioning")
     assert "ROLLED BACK" in result.stderr
-    count = 2 if operation in ("move", "up") else 1
+    count = 2 if operation in ("move", "up", "restart") else 1
     assert (tmp_path / "log" / f"{operation}_locks").read_text().splitlines() == ["locked"] * count
 
 
@@ -565,3 +570,30 @@ def test_queued_install_cannot_publish_after_rollback_check(tmp_path):
     assert "ROLLED BACK" in result.stderr
     assert (tmp_path / "log/late_status").read_text().strip() != "0"
     assert (tmp_path / "datasources/alerting-influx.yml").read_text() == ORIGINAL
+
+
+@pytest.mark.parametrize("content", [b"a" * 32 + b"\n", b"done-invalid", b"revoked-" + b"a" * 32 + b"\n\n"])
+def test_issue_preserves_active_or_invalid_ticket(tmp_path, content):
+    result, comp, docker = run(tmp_path, lock_content=content)
+    lock = tmp_path / "log/lock"
+    assert result.returncode != 0
+    assert lock.read_bytes() == content
+    assert "another run is active or was abandoned" in result.stderr
+    assert "after confirming no run is active" in result.stderr
+    assert f"truncate -s 0 {lock}" in result.stderr
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+    assert "restart grafana" not in docker
+
+
+@pytest.mark.parametrize("content", [b"", b"done-" + b"a" * 32, b"revoked-" + b"b" * 32 + b"\n"])
+def test_issue_accepts_idle_lock_and_marks_done(tmp_path, content):
+    result, _, _ = run(tmp_path, lock_content=content)
+    assert result.returncode == 0, result.stderr
+    assert re.fullmatch(rb"done-[0-9a-f]{32}\n", (tmp_path / "log/lock").read_bytes())
+
+
+def test_late_apply_restart_refused_after_rollback(tmp_path):
+    _, comp, docker = run(tmp_path, "late_restart")
+    assert docker.count("restart grafana") == 1
+    assert (tmp_path / "log/snapshots").read_text() == ORIGINAL
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE

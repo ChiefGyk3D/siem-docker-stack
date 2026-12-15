@@ -252,7 +252,21 @@ fi
 exec 9<>"$lock" || exit 1
 flock -w "$wait" 9 || exit 1
 case $action in
-    issue) echo "$ticket" >"$lock" || exit 1 ;;
+    issue)
+        # Accept one terminal ticket with an optional final newline. Count
+        # bytes too, since Bash read skips NULs and stops at the first line.
+        size=$(stat -c %s -- "$lock") || exit 1
+        if ((size)); then
+            newline=0
+            IFS= read -r -n 41 current <&9 && newline=1
+            if [[ ! $current =~ ^(done|revoked)-[[:xdigit:]]{32}$ ]] ||
+                ((size != ${#current} + newline)); then
+                echo "$lock: another run is active or was abandoned." >&2
+                echo "Recover only after confirming no run is active: truncate -s 0 $lock" >&2
+                exit 1
+            fi
+        fi
+        echo "$ticket" >"$lock" || exit 1 ;;
     restore | rollback | recover) [[ $(<"$lock") == "revoked-$ticket" ]] || exit 1 ;;
     *) [[ $(<"$lock") == "$ticket" ]] || exit 1 ;;
 esac
@@ -385,7 +399,11 @@ snapshot_datasource() {
 cleanup_snapshot() {
     locked_remote "$1" "
         if [[ \$1 != NONE ]]; then rm -f -- \"\$1\" || exit 1; fi
-        : >\"\$lock\"
+        if [[ \$action == finish ]]; then
+            echo \"done-\$ticket\" >\"\$lock\"
+        else
+            : >\"\$lock\"
+        fi
     " "'$ds_snapshot'"
 }
 
@@ -500,7 +518,7 @@ PYTHON
 
 restart_grafana() {
     local i since inside
-    REMOTE_TIMEOUT=180 remote "docker restart '$grafana'" >/dev/null || return 1
+    locked_remote "$1" 'timeout -k 5 150 docker restart "$1"' "'$grafana'" 180 >/dev/null || return 1
     since=$(remote "docker inspect -f '{{.State.StartedAt}}' '$grafana'") || return 1
     [[ $since =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]] || return 1
     if [[ $1 == apply ]]; then
