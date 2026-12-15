@@ -954,13 +954,21 @@ An unset variable defaults to `/etc/grafana/provisioning`.
 With the repository's Compose mount, that path is
 `/etc/grafana/provisioning/datasources`.
 The directory must be neither group- nor world-writable. The installer
-rejects symlinks for the directory and file, and unrelated UIDs in
-`alerting-influx.yml`.
+rejects symlinks for the directory and file. An existing
+`alerting-influx.yml` must be empty, declare an empty datasource list, or
+use the repository's block layout with plain values. Each entry needs a
+direct `uid` of `influxdb-pfsense` or `influxdb-unifi`.
 
 Apply preflight requires exactly one running InfluxDB service container,
-a volume or bind mount at `/var/lib/influxdb`, exactly one
-`INFLUXDB_HTTP_AUTH_ENABLED=false` setting and no other container named or
-aliased `siem-influxdb` on the network. It records the sorted, nonempty set
+a volume or bind mount at `/var/lib/influxdb`, and no other container named
+or aliased `siem-influxdb` on the network. Set `INFLUXDB_HTTP_AUTH_ENABLED`
+exactly once to `true` or `false`. With auth on, the InfluxDB CLI reads
+`INFLUX_USERNAME` and `INFLUX_PASSWORD` inside its container. Both datasource
+entries retain the Grafana references to `GRAFANA_INFLUX_USER` and
+`GRAFANA_INFLUX_PASSWORD`. Preflight requires both pairs to be nonempty in
+their respective containers without sending credential values over SSH.
+
+Preflight records the sorted, nonempty set
 of names from `SHOW DATABASES`, the mount type and source, and the count
 from `SHOW MEASUREMENTS` for each database. These checks cannot verify
 individual points.
@@ -1003,9 +1011,9 @@ bash scripts/live-deploy/apply-influx-alias.sh --apply \
 4. Record the prior datasource SHA-256 or `NONE` for an absent file.
    Generate and record a random snapshot path locally before SSH so a lost
    response leaves a known cleanup path. Under the lock, create it with
-   noclobber and mode `0600` beside the target. Verify the copy by SHA-256
-   or leave it empty for `NONE`. Install under the remote lock. Render the
-   repository template with
+   noclobber and mode `0600` beside the target. Record the original UID, GID
+   and mode and verify the copy by SHA-256, or leave it empty for `NONE`.
+   Install under the remote lock. Render the repository template with
    `http://siem-influxdb:8086`. The installer keeps a separate timestamped
    backup when replacing an existing file. It skips identical writes.
 5. Restart only Grafana even if the file was identical. Compare the installed
@@ -1058,15 +1066,17 @@ recovery. Clear the ticket by truncating the lock file without replacing it.
 
 1. If installation began, compare the current datasource with the recorded
    state. For changed content, verify the snapshot SHA-256 before restoring
-   it to `alerting-influx.yml`, preserving the live owner and mode. Compare
+   it to `alerting-influx.yml` with the recorded UID, GID and mode. Stop
+   if the original metadata is unavailable. Compare
    with `cmp`. For `NONE`, remove only the file this run created and verify
    absence. Run `docker restart grafana` and repeat the recovery checks.
-2. In the remote Compose directory, verify the backup against the printed
+2. In the remote Compose directory, use the same `-f` file as apply for every
+   Compose command below. Verify the backup against the printed
    SHA-256 with `sha256sum`. Copy it over the existing regular file with
    `cp` to retain the live file mode. Recheck the checksum and run
-   `docker compose config -q`.
-3. If recreation began, run `docker compose up -d --no-deps --force-recreate influxdb`
-   and confirm `docker exec "$(docker compose ps -q influxdb)" influx -execute 'SHOW DATABASES'`
+   `docker compose -f docker-compose.yml config -q`.
+3. If recreation began, run `docker compose -f docker-compose.yml up -d --no-deps --force-recreate influxdb`
+   and confirm `docker exec "$(docker compose -f docker-compose.yml ps -q influxdb)" influx -execute 'SHOW DATABASES'`
    returns the original set of database names. Verify the mount type and
    source and compare each database's measurement count with preflight.
 

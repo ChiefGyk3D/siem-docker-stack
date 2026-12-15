@@ -19,6 +19,48 @@ _datasource_replace() {
     mv -fT -- "$staged" "$live"
 }
 
+# Recognize the block layout we provision. Reject ambiguous YAML instead of
+# treating a nested uid or the next entry's uid as proof of ownership.
+_datasource_known_entries() {
+    [[ ! -s $1 ]] && return 0
+    awk '
+        /^[[:space:]]*(#|$)/ {
+            if (tolower($0) ~ /uid/) exit 1
+            next
+        }
+        /^apiVersion: +1 *$/ && !header && !version { version = 1; next }
+        /^datasources: *(\[\])? *$/ && !header {
+            header = 1
+            empty = /\[\]/
+            next
+        }
+        !header || empty || /\t/ { exit 1 }
+        /^ *- / {
+            if (entry && !known) exit 1
+            if (entry && index($0, "-") != indent) exit 1
+            indent = index($0, "-")
+            entry = 1
+            known = 0
+            sub(/- /, "  ")
+        }
+        {
+            if (!entry || !match($0, /^ *[a-zA-Z0-9_]+:( |$)/)) exit 1
+            # Only plain values. Multiline quoted strings can hide apparent keys.
+            value = $0
+            sub(/^[^:]+: */, "", value)
+            if (value !~ /^($|[a-zA-Z0-9_$#./-])/) exit 1
+            field = match($0, /[^ ]/)
+            if (field < indent + 2) exit 1
+            if (tolower($0) ~ /uid/) {
+                if (known || field != indent + 2 ||
+                    $0 !~ /^ *uid: +(influxdb-pfsense|influxdb-unifi) *( +#.*)?$/) exit 1
+                known = 1
+            }
+        }
+        END { if (!empty && !known) exit 1 }
+    ' < "$1"
+}
+
 datasource_install() (
     [[ $# == 3 ]] || exit 1
     local src=$1 dir=$2 alias=$3 target tmp='' backup='' created=0
@@ -29,10 +71,7 @@ datasource_install() (
     [[ ! -L $target ]] || exit 1
     if [[ -e $target ]]; then
         [[ -f $target ]] || exit 1
-        # Refuse ambiguous YAML rather than risk replacing an unrelated datasource.
-        if grep -i 'uid' -- "$target" | grep -Eiv '^[[:space:]]*(-[[:space:]]*)?uid:[[:space:]]*(influxdb-pfsense|influxdb-unifi)[[:space:]]*(#.*)?$' >/dev/null; then
-            exit 1
-        fi
+        _datasource_known_entries "$target" || exit 1
     fi
     grep -Fq '$INFLUXDB_ALERTING_URL' -- "$src" || exit 1
     trap '[[ -z $tmp ]] || rm -f -- "$tmp"; if (( created )); then rm -f -- "$backup"; fi' EXIT
@@ -56,8 +95,8 @@ datasource_install() (
 )
 
 datasource_rollback() (
-    [[ $# == 2 ]] || exit 1
-    local dir=$1 backup=$2 target tmp=''
+    [[ $# == 2 || $# == 3 ]] || exit 1
+    local dir=$1 backup=$2 target tmp='' metadata=${3-}
     _datasource_check_dir "$dir" || exit 1
     target=$dir/alerting-influx.yml
     [[ ! -L $target && ( ! -e $target || -f $target ) ]] || exit 1
@@ -67,11 +106,22 @@ datasource_rollback() (
     fi
     [[ ${backup%/*} == "$dir" && ${backup##*/} == alerting-influx.yml.bak-?* ]] || exit 1
     [[ -f $backup && ! -L $backup ]] || exit 1
+    # A standalone restore without snapshot metadata needs an intact reference.
+    if [[ $# == 2 && -f $target ]]; then
+        metadata=$(stat -c '%u:%g:%a' -- "$target") || exit 1
+    fi
+    if [[ ! $metadata =~ ^[0-9]+:[0-9]+:[0-7]{1,4}$ ]]; then
+        echo 'ROLLBACK FAILED: original datasource owner and mode unavailable' >&2
+        exit 1
+    fi
     trap '[[ -z $tmp ]] || rm -f -- "$tmp"' EXIT
     tmp=$(mktemp "$dir/.alerting-influx.yml.XXXXXXXX") || exit 1
     cat -- "$backup" >"$tmp" || exit 1
     cmp -s -- "$backup" "$tmp" || exit 1
-    _datasource_replace "$tmp" "$target" || exit 1
+    chown -- "${metadata%:*}" "$tmp" || exit 1
+    chmod -- "${metadata##*:}" "$tmp" || exit 1
+    [[ $(stat -c '%u:%g:%a' -- "$tmp") == "$metadata" ]] || exit 1
+    mv -fT -- "$tmp" "$target" || exit 1
     tmp=''
     cmp -s -- "$backup" "$target"
 )

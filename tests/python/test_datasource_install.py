@@ -118,18 +118,31 @@ def test_rollback_restore(env, live_temps):
     assert not staged.exists() and not restored.exists()
 
 
-def test_partial_render_leaves_original(env, tmp_path, live_temps):
+def check_partial_render(env, tmp_path, monkeypatch):
     template, live = env
     target = live / 'alerting-influx.yml'
     target.write_bytes(b'datasources: []\n')
     before = snapshot(live)
     writer = tmp_path / 'sed'
-    writer.write_text('#!/bin/sh\necho partial\nexit 1\n')
+    writer.write_text('#!/bin/sh\necho partial\necho partial-render >&2\nexit 1\n')
     writer.chmod(0o755)
-    assert call('datasource_install', template, live, 'influx').returncode != 0
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    result = call('datasource_install', template, live, 'influx')
+    assert 'partial-render' in result.stderr
+    assert result.returncode != 0
+    assert snapshot(live) == before
+
+
+def test_partial_render_without_path_fixture(env, tmp_path, monkeypatch):
+    check_partial_render(env, tmp_path, monkeypatch)
+
+
+def test_partial_render_leaves_original(env, tmp_path, live_temps, monkeypatch):
+    _, live = env
+    check_partial_render(env, tmp_path, monkeypatch)
     staged, = live_temps()
     assert staged.parent == live
-    assert snapshot(live) == before
+    assert not staged.exists()
 
 
 def test_rollback_new(env):
@@ -145,4 +158,32 @@ def test_rollback_bad_name(env):
     backup.write_text('bad')
     before = snapshot(live)
     assert call('datasource_rollback', live, backup).returncode != 0
+    assert snapshot(live) == before
+
+
+def test_missing_target_without_metadata_fails_closed(env):
+    _, live = env
+    backup = live / 'alerting-influx.yml.bak-snapshot-test'
+    backup.write_text('datasources: []\n')
+    before = snapshot(live)
+    result = call('datasource_rollback', live, backup)
+    assert result.returncode != 0 and 'ROLLBACK FAILED' in result.stderr
+    assert snapshot(live) == before
+
+
+@pytest.mark.parametrize('content', [
+    'datasources:\n  - name: unrelated\n',
+    'datasources:\n  - uid: influxdb-unifi\n  - name: unrelated\n',
+    'datasources:\n  - name: unrelated\n  - uid: influxdb-pfsense\n',
+    'datasources:\n  - name: unrelated\n    jsonData:\n      uid: influxdb-unifi\n',
+    'datasources: [{name: unrelated}]\n',
+    'datasources:\n  - uid: influxdb-unifi#other\n',
+    'datasources:\n  - name: "unrelated\n    uid: influxdb-unifi\n    text: end"\n',
+    'other: value\n',
+])
+def test_refuse_unidentified_datasources(env, content):
+    template, live = env
+    (live / 'alerting-influx.yml').write_text(content)
+    before = snapshot(live)
+    assert call('datasource_install', template, live, 'influx').returncode != 0
     assert snapshot(live) == before

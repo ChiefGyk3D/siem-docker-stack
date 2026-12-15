@@ -51,7 +51,7 @@ if [[ $SCENARIO == swap_backup && $cmd == *"cp -p"* ||
 fi
 if [[ $SCENARIO == late_* && ! -e $FAKE_LOG/command ]]; then
     case "$SCENARIO:$cmd" in
-        late_restart:*"docker restart"*|late_replace:*"mv -fT"*|late_recreate:*"docker compose up"*|late_snapshot:*bak-snapshot-*)
+        late_restart:*"docker restart"*|late_replace:*"mv -fT"*|late_recreate:*"docker compose "*" up "*|late_snapshot:*bak-snapshot-*)
             cat > "$FAKE_LOG/queued"
             printf '%s' "$cmd" > "$FAKE_LOG/command"
             exit 255 ;;
@@ -103,6 +103,11 @@ fi
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 echo "$*" >> "$FAKE_LOG/docker"
 cf="$COMPOSE_FILE"
+if [[ $1 == compose ]]; then
+    [[ $2 == -f && $PWD/$3 == "$cf" ]] || exit 98
+    shift 3
+    set -- compose "$@"
+fi
 has_alias() { grep -q "$ALIAS" "$cf"; }
 state() { if has_alias && [ -e "$FAKE_LOG/recreated" ]; then echo new; else echo old; fi; }
 cur_cid() { if [ -e "$FAKE_LOG/recreated" ]; then cat "$FAKE_LOG/recreated"; else echo "$OLD"; fi; }
@@ -134,7 +139,7 @@ case "$1 $2" in
             elif [[ $(state) == new && $SCENARIO == type_change ]]; then echo 'volume "/data"'
             else echo 'bind "/data"'; fi
         fi ;;
-    *Config.Env*) echo PATH=/bin; echo INFLUXDB_HTTP_AUTH_ENABLED=false ;;
+    *Config.Env*) echo false ;;
     *StartedAt*) cat "$FAKE_LOG/start" ;;
     *IPAddress*) cur_ip ;;
     *Aliases*)
@@ -158,6 +163,8 @@ case "$1 $2" in
     [[ "$3" == "$(cat "$FAKE_LOG/start")" && "$4" == grafana ]] || exit 98
     if [ ! -e "$FAKE_LOG/restoring" ]; then
         case "$SCENARIO" in
+            provisioning_missing) rm -- "$DS"; exit 1 ;;
+            provisioning_mode) chmod 0644 "$DS"; exit 1 ;;
             provisioning_corrupt) echo corrupt > "$DS".bak-snapshot-*; exit 1 ;;
             provisioning*) echo 'logger=provisioning.datasources level=error msg="Unable to provision"' >&2 ;;
             evaluation) echo 'logger=ngalert.scheduler level=error msg="Failed to evaluate rule"' ;;
@@ -225,7 +232,9 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def run(tmp_path, scenario="ok", corrupt_cp=0, compose_text=COMPOSE, lock_content=None):
+def run(tmp_path, scenario="ok", corrupt_cp=0, compose_text=COMPOSE, lock_content=None, compose_file=None):
+    file_args = ["--compose-file", compose_file] if compose_file else []
+    compose_file = compose_file or "docker-compose.yml"
     bin_dir = tmp_path / "bin"
     log = tmp_path / "log"
     comp = tmp_path / "compose"
@@ -239,10 +248,14 @@ def run(tmp_path, scenario="ok", corrupt_cp=0, compose_text=COMPOSE, lock_conten
     ds.parent.mkdir(mode=0o700)
     if scenario not in ("evaluation", "lost_absent"):
         ds.write_text(RENDERED if scenario.endswith("unchanged") else ORIGINAL)
+    if scenario in ("provisioning_missing", "provisioning_mode"):
+        if os.geteuid() == 0:
+            os.chown(ds, 65534, 65534)
+        ds.chmod(0o640)
     if scenario == "install_refused":
         ds.write_text("uid: unrelated\n")
-    (comp / "docker-compose.yml").write_text(compose_text)
-    target = comp / "docker-compose.yml"
+    (comp / compose_file).write_text(compose_text)
+    target = comp / compose_file
     if os.geteuid() == 0:
         os.chown(target, 65534, 65534)
     target.chmod(0o640)
@@ -287,7 +300,7 @@ exec /bin/rm "$@"
         (bin_dir / name).chmod(0o755)
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", FAKE_LOG=str(log),
                SCENARIO=scenario, DS=str(ds), OLD=OLD, NEW=NEW, OTHER=OTHER, ALIAS=ALIAS,
-               COMPOSE_FILE=str(comp / "docker-compose.yml"), CORRUPT_CP=str(corrupt_cp),
+               COMPOSE_FILE=str(comp / compose_file), CORRUPT_CP=str(corrupt_cp),
                REMOTE_TIMEOUT="1" if scenario in ("busy", "rollback_busy") else "60", APPLY_POLL_SLEEP="1", TMPDIR=str(tmp_path))
     if scenario == "busy":
         lock = (log / "lock").open("x")
@@ -298,7 +311,7 @@ exec /bin/rm "$@"
             ["bash", str(SCRIPT), "--apply", "--host", "user@example", "--key", "/example/key",
              "--compose-dir", str(comp), "--service", "influxdb",
              "--grafana-container", "grafana", "--network", "example-network",
-             "--compose-network", "example",
+             "--compose-network", "example", *file_args,
              "--datasources-dir", str(ds.parent)],
             capture_output=True, text=True, env=env, timeout=60,
         )
@@ -311,6 +324,10 @@ exec /bin/rm "$@"
                               input=(log / "queued").read_bytes(), env=env, timeout=5)
         assert late.returncode != 0
     docker = (log / "docker").read_text().splitlines() if (log / "docker").exists() else []
+    for cmd in docker:
+        if cmd.startswith("compose "):
+            assert cmd.startswith(f"compose -f {compose_file} ")
+    docker = [cmd.replace(f"compose -f {compose_file} ", "compose ", 1) for cmd in docker]
     after = target.stat()
     assert (after.st_mode, after.st_uid, after.st_gid) == (before.st_mode, before.st_uid, before.st_gid)
     return result, comp, docker
@@ -597,3 +614,26 @@ def test_late_apply_restart_refused_after_rollback(tmp_path):
     assert docker.count("restart grafana") == 1
     assert (tmp_path / "log/snapshots").read_text() == ORIGINAL
     assert (comp / "docker-compose.yml").read_text() == COMPOSE
+
+
+def test_custom_compose_file_through_rollback(tmp_path):
+    result, comp, _ = run(tmp_path, "alias_wrong", compose_file="custom.yml")
+    assert "ROLLED BACK" in result.stderr
+    assert (comp / "custom.yml").read_text() == COMPOSE
+    commands = (tmp_path / "log/docker").read_text().splitlines()
+    compose = [cmd for cmd in commands if cmd.startswith("compose ")]
+    assert all(cmd.startswith("compose -f custom.yml ") for cmd in compose)
+    assert compose.count("compose -f custom.yml config -q") == 2
+    assert sum(" up " in cmd for cmd in compose) == 2
+    assert sum(" ps " in cmd for cmd in compose) >= 2
+
+
+@pytest.mark.parametrize("scenario", ["provisioning_missing", "provisioning_mode"])
+def test_rollback_restores_snapshot_metadata(tmp_path, scenario):
+    result, _, _ = run(tmp_path, scenario)
+    assert result.returncode == 1 and "ROLLED BACK" in result.stderr
+    ds = tmp_path / "datasources/alerting-influx.yml"
+    assert ds.read_text() == ORIGINAL
+    st = ds.stat()
+    assert st.st_mode & 0o7777 == 0o640
+    assert (st.st_uid, st.st_gid) == ((65534, 65534) if os.geteuid() == 0 else (os.geteuid(), os.getegid()))

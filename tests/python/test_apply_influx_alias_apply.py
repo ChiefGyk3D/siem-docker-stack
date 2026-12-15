@@ -20,7 +20,7 @@ with open(os.environ['FAKE_SSH_LOG'], 'a') as log:
     log.write(command + '\\n')
 if scenario == 'ssh_down':
     sys.exit(255)
-if 'compose ps -q' in command:
+if "compose -f 'docker-compose.yml' ps -q" in command:
     if scenario == 'no_container':
         sys.exit(0)
     print(os.environ['CID'])
@@ -40,12 +40,19 @@ elif 'GF_PATHS_PROVISIONING' in command:
 elif 'SHOW MEASUREMENTS' in command:
     print('name,name\\nmeasurements,first')
 elif "range .Config.Env" in command:
-    print('PATH=/bin')
-    auth = {'auth_enabled': 'true', 'auth_unset': None}.get(scenario, 'false')
+    assert '{{println .}}' not in command
+    auth = {'auth_enabled': 'true', 'auth_unset': None}.get(scenario, 'true' if scenario.startswith('enabled_') else 'false')
     if auth is not None:
-        print('INFLUXDB_HTTP_AUTH_ENABLED=' + auth)
+        print(auth)
     if scenario == 'auth_twice':
-        print('INFLUXDB_HTTP_AUTH_ENABLED=true')
+        print('true')
+elif 'INFLUX_PASSWORD' in command:
+    import shlex
+    names = ('GRAFANA_INFLUX_USER', 'GRAFANA_INFLUX_PASSWORD') if 'grafana' in command else ('INFLUX_USERNAME', 'INFLUX_PASSWORD')
+    env = {name: 'x' for name in names} if scenario != 'auth_enabled' else {}
+    if scenario[8:] in names:
+        env[scenario[8:]] = ''
+    os.execve('/bin/sh', shlex.split(command)[3:], env)
 elif 'docker ps -aq' in command:
     print(os.environ['CID'] + ' /influx influxdb abc')
     if scenario == 'alias_owned':
@@ -72,7 +79,7 @@ DS = "/srv/grafana/provisioning/datasources"
 PARENT = ("/srv/grafana/provisioning", "/etc/grafana/provisioning")
 
 
-def run(tmp_path, scenario, mounts=((DS, "/etc/grafana/provisioning/datasources"),), directory=DS):
+def run(tmp_path, scenario, mounts=((DS, "/etc/grafana/provisioning/datasources"),), directory=DS, extra=()):
     log = tmp_path / "calls"
     ssh = tmp_path / "ssh"
     ssh.write_text(FAKE_SSH)
@@ -83,7 +90,7 @@ def run(tmp_path, scenario, mounts=((DS, "/etc/grafana/provisioning/datasources"
         ["bash", str(SCRIPT), "--apply", "--host", "user@example", "--key", "/example/key",
          "--compose-dir", "/example/compose", "--service", "influxdb",
          "--grafana-container", "grafana", "--network", "example-network",
-         "--datasources-dir", directory],
+         "--datasources-dir", directory, *extra],
         capture_output=True, text=True, env=env, timeout=20,
     )
     calls = log.read_text().splitlines() if log.exists() else []
@@ -92,6 +99,7 @@ def run(tmp_path, scenario, mounts=((DS, "/etc/grafana/provisioning/datasources"
 
 def assert_read_only(calls):
     for call in calls:
+        assert not ("docker compose " in call and " up " in call)
         for forbidden in ("cat >", "docker compose up", "restart", " rm ", "sed -i",
                           " mv ", " cp ", "docker network connect", "docker stop"):
             assert forbidden not in call, call
@@ -152,7 +160,11 @@ def test_own_alias_is_not_a_conflict(tmp_path):
 @pytest.mark.parametrize("scenario,message", [
     ("missing_mount", "/var/lib/influxdb"),
     ("temporary", "/var/lib/influxdb"),
-    ("auth_enabled", "not explicitly off"),
+    ("auth_enabled", "INFLUX_USERNAME and INFLUX_PASSWORD"),
+    ("enabled_INFLUX_USERNAME", "INFLUX_USERNAME and INFLUX_PASSWORD"),
+    ("enabled_INFLUX_PASSWORD", "INFLUX_USERNAME and INFLUX_PASSWORD"),
+    ("enabled_GRAFANA_INFLUX_USER", "GRAFANA_INFLUX_USER and GRAFANA_INFLUX_PASSWORD"),
+    ("enabled_GRAFANA_INFLUX_PASSWORD", "GRAFANA_INFLUX_USER and GRAFANA_INFLUX_PASSWORD"),
     ("auth_unset", "not set exactly once"),
     ("auth_twice", "not set exactly once"),
     ("alias_owned", "already held by another container"),
@@ -176,3 +188,21 @@ def test_preflight_refuses_without_remote_writes(tmp_path, scenario, message):
 def test_guard_bites_on_a_write_command():
     with pytest.raises(AssertionError):
         assert_read_only(["cd /x && docker compose up -d"])
+
+
+def test_authenticated_preflight_uses_container_credentials(tmp_path):
+    result, calls = run(tmp_path, "enabled_ok")
+    assert "Preflight passed." in result.stdout
+    assert_read_only(calls)
+    queries = [call for call in calls if " influx " in call]
+    assert len(queries) == 3
+    assert all(" influx -execute " in q or " influx -database " in q for q in queries)
+    assert all("-password" not in q and "-username" not in q for q in queries)
+
+
+@pytest.mark.parametrize("option", ["--service", "--compose-network", "--alias"])
+@pytest.mark.parametrize("value", ["Upper", "has.dot"])
+def test_reject_editor_names_before_ssh(tmp_path, option, value):
+    result, calls = run(tmp_path, "ok", extra=(option, value))
+    assert result.returncode != 0 and "Invalid" in result.stderr
+    assert not calls

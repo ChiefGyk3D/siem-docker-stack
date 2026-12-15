@@ -48,6 +48,9 @@ done
 for name in "$service" "$grafana" "$network" "$alias_name" "$compose_file" "$compose_network"; do
     [[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || invalid name
 done
+for name in "$service" "$compose_network" "$alias_name"; do
+    [[ $name =~ ^[a-z0-9_-]+$ ]] || invalid name
+done
 [[ ! $alias_name =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || invalid alias
 if [[ ${INFLUX_URL-} =~ ^(https?://)?[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?(/.*)?$ ]]; then
     invalid INFLUX_URL
@@ -82,7 +85,7 @@ remote "[ -f '$cf' ] && [ ! -L '$cf' ]" ||
     preflight_fail 'could not verify a regular, non-symlink compose file over SSH'
 
 printf '%s\n' 'Preflight: locating the InfluxDB container.'
-cid=$(remote "cd '$compose_dir' && docker compose ps -q '$service'") ||
+cid=$(remote "cd '$compose_dir' && docker compose -f '$compose_file' ps -q '$service'") ||
     preflight_fail 'could not list the compose service over SSH'
 [[ $cid =~ ^[0-9a-f]{12,64}$ ]] ||
     preflight_fail "expected exactly one running container for service '$service'"
@@ -123,16 +126,22 @@ provisioning=$(remote "docker exec '$grafana' sh -c 'printf \"%s\" \"\${GF_PATHS
     preflight_fail 'Grafana mount does not match GF_PATHS_PROVISIONING/datasources'
 printf 'Preflight: Grafana datasource directory: %s\n' "$ds_dest"
 
-printf '%s\n' 'Preflight: checking that InfluxDB HTTP authentication is off.'
-env_out=$(remote "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' '$cid'") ||
-    preflight_fail 'could not inspect the InfluxDB container environment'
-auth_lines=$(grep -c '^INFLUXDB_HTTP_AUTH_ENABLED=' <<<"$env_out" || true)
-if [[ $auth_lines != 1 ]]; then
-    preflight_fail 'INFLUXDB_HTTP_AUTH_ENABLED is not set exactly once; refusing to guess'
-fi
-auth_value=$(grep '^INFLUXDB_HTTP_AUTH_ENABLED=' <<<"$env_out")
-[[ $auth_value == 'INFLUXDB_HTTP_AUTH_ENABLED=false' ]] ||
-    preflight_fail 'InfluxDB HTTP authentication is not explicitly off; the alias design needs it off'
+printf '%s\n' 'Preflight: checking InfluxDB HTTP authentication.'
+# Return only the auth flag, including duplicates. Never export the environment.
+auth_filter='{{range .Config.Env}}{{if eq (index (split . "=") 0) "INFLUXDB_HTTP_AUTH_ENABLED"}}{{if eq . "INFLUXDB_HTTP_AUTH_ENABLED=true"}}{{println "true"}}{{else if eq . "INFLUXDB_HTTP_AUTH_ENABLED=false"}}{{println "false"}}{{else}}{{println "invalid"}}{{end}}{{end}}{{end}}'
+auth=$(remote "docker inspect -f '$auth_filter' '$cid'") ||
+    preflight_fail 'could not inspect the InfluxDB authentication setting'
+case $auth in
+    false) ;;
+    true)
+        remote "docker exec '$cid' sh -c 'test -n \"\$INFLUX_USERNAME\" && test -n \"\$INFLUX_PASSWORD\"'" ||
+            preflight_fail 'InfluxDB auth requires nonempty INFLUX_USERNAME and INFLUX_PASSWORD in InfluxDB'
+        remote "docker exec '$grafana' sh -c 'test -n \"\$GRAFANA_INFLUX_USER\" && test -n \"\$GRAFANA_INFLUX_PASSWORD\"'" ||
+            preflight_fail 'InfluxDB auth requires nonempty GRAFANA_INFLUX_USER and GRAFANA_INFLUX_PASSWORD in Grafana'
+        ;;
+    invalid) preflight_fail 'INFLUXDB_HTTP_AUTH_ENABLED must be true or false' ;;
+    *) preflight_fail 'INFLUXDB_HTTP_AUTH_ENABLED is not set exactly once; refusing to guess' ;;
+esac
 
 printf '%s\n' 'Preflight: checking that the alias is not held by another container.'
 holders=$(remote "ids=\$(docker ps -aq --filter 'network=$network'); [ -z \"\$ids\" ] || docker inspect -f '{{.Id}} {{.Name}} {{range (index .NetworkSettings.Networks \"$network\").Aliases}}{{.}} {{end}}' \$ids") ||
@@ -304,7 +313,7 @@ replace_compose() {
 }
 
 recreate_influx() {
-    locked_remote "$1" "cd \"\$1\" && docker compose up -d --no-deps --force-recreate \"\$2\"" "'$compose_dir' '$service'" 180
+    locked_remote "$1" "cd \"\$1\" && docker compose -f \"\$3\" up -d --no-deps --force-recreate \"\$2\"" "'$compose_dir' '$service' '$compose_file'" 180
 }
 
 # Bounded wait until the service container answers a database query.
@@ -312,7 +321,7 @@ recreate_influx() {
 wait_for_influx() {
     local i id names
     for ((i = 0; i < poll_max; i++)); do
-        if id=$(remote "cd '$compose_dir' && docker compose ps -q '$service'") &&
+        if id=$(remote "cd '$compose_dir' && docker compose -f '$compose_file' ps -q '$service'") &&
             [[ $id =~ ^[0-9a-f]{12,64}$ ]] &&
             remote "docker exec '$id' influx -execute 'SHOW DATABASES' -format csv" >"$work/dbs" 2>/dev/null &&
             names=$(database_names <"$work/dbs") && [[ $names == "$db_before" ]]; then
@@ -364,6 +373,7 @@ verify_alias() {
 ds_lib="$script_dir/lib-datasource-install.sh"
 ds_target="$datasources_dir/alerting-influx.yml"
 ds_snapshot=NONE
+ds_metadata=NONE
 ds_before=
 grafana_started=0
 
@@ -387,13 +397,18 @@ snapshot_datasource() {
     [[ $suffix =~ ^[0-9a-f]{32}$ ]] || return 1
     ds_snapshot=$ds_target.bak-snapshot-$suffix
     printf 'Reserved datasource snapshot path: %s\n' "$ds_snapshot"
-    locked_datasource snapshot || {
+    ds_metadata=$(locked_datasource snapshot) || {
         status=$?
         # A confirmed collision belongs to someone else.
         if ((status == 73)); then ds_snapshot=NONE; fi
         return 1
     }
-    printf 'Datasource snapshot: %s (sha256 %s)\n' "$ds_snapshot" "$ds_before"
+    if [[ $ds_before == NONE ]]; then
+        [[ $ds_metadata == NONE ]] || return 1
+    else
+        [[ $ds_metadata =~ ^[0-9]+:[0-9]+:[0-7]{1,4}$ ]] || return 1
+    fi
+    printf 'Datasource snapshot: %s (sha256 %s, uid:gid:mode %s)\n' "$ds_snapshot" "$ds_before" "$ds_metadata"
 }
 
 cleanup_snapshot() {
@@ -412,14 +427,18 @@ locked_datasource() {
     cat "$ds_lib" >"$work/action" || return 1
     printf '\n%s\n' "$lock_guard" >>"$work/action" || return 1
     cat >>"$work/action" <<'REMOTE' || return 1
-dir=$1 snapshot=$2 before=$3
+dir=$1 snapshot=$2 before=$3 metadata=$6
 target=$dir/alerting-influx.yml
 if [[ $action == snapshot ]]; then
     _datasource_check_dir "$dir" || exit 73
     (umask 077 && set -C && : >"$snapshot") || exit 73
     if [[ $before != NONE ]]; then
+        [[ -f $target && ! -L $target ]] || exit 1
+        stat -c '%u:%g:%a' -- "$target" || exit 1
         cp -T -- "$target" "$snapshot" || exit 1
         sum=$(sha256sum -- "$snapshot") && [[ ${sum%% *} == "$before" ]] || exit 1
+    else
+        echo NONE
     fi
     exit 0
 fi
@@ -441,6 +460,7 @@ matches_original() {
         [[ ! -e $target && ! -L $target && -x $dir ]]
     else
         [[ -f $target && ! -L $target ]] || return 1
+        [[ $(stat -c '%u:%g:%a' -- "$target") == "$metadata" ]] || return 1
         sum=$(sha256sum -- "$target") && [[ ${sum%% *} == "$before" ]]
     fi
 }
@@ -451,11 +471,11 @@ if ! matches_original; then
         sum=$(sha256sum -- "$snapshot") && [[ ${sum%% *} == "$before" ]] || exit 1
         backup=$snapshot
     fi
-    datasource_rollback "$dir" "$backup" || exit 1
+    datasource_rollback "$dir" "$backup" "$metadata" || exit 1
 fi
 matches_original
 REMOTE
-    remote "bash -s -- '$action' '$lock' '$ticket' '$REMOTE_TIMEOUT' '$datasources_dir' '$ds_snapshot' '$ds_before' '$alias_name' '$encoded'" <"$work/action"
+    remote "bash -s -- '$action' '$lock' '$ticket' '$REMOTE_TIMEOUT' '$datasources_dir' '$ds_snapshot' '$ds_before' '$alias_name' '$encoded' '$ds_metadata'" <"$work/action"
 }
 
 install_datasource() {
@@ -567,7 +587,7 @@ rollback() {
             rollback_failed 'the restored compose file does not match the backup checksum'
     fi
     if ((recreated)); then
-        remote "cd '$compose_dir' && docker compose config -q" ||
+        remote "cd '$compose_dir' && docker compose -f '$compose_file' config -q" ||
             rollback_failed 'the restored compose file does not validate'
         recreate_influx restore ||
             rollback_failed 'could not recreate the service from the restored compose file'
@@ -612,7 +632,7 @@ replace_compose install "$new_sum" <"$work/compose.yml" ||
     rollback 'could not write the new compose file'
 now=$(remote_sum "$cf") && [[ $now == "$new_sum" ]] ||
     rollback 'the written compose file does not match what was sent'
-remote "cd '$compose_dir' && docker compose config -q" ||
+remote "cd '$compose_dir' && docker compose -f '$compose_file' config -q" ||
     rollback 'docker compose config rejected the new file'
 
 printf '%s\n' 'Step 3: recreating only the InfluxDB service.'
