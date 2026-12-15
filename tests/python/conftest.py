@@ -106,3 +106,19 @@ def write_stat_stub(stubs, owner=0, mode="755", extra=""):
     (stubs / "stat").chmod(0o755)
     (stubs / "id").write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
     (stubs / "id").chmod(0o755)
+
+
+@pytest.fixture
+def live_temps(tmp_path, monkeypatch):
+    """Record actual mktemp files, excluding the local work directory."""
+    log = tmp_path / "temps"
+    wrapper = tmp_path / "mktemp"
+    wrapper.write_text("""#!/bin/sh
+path=$(/usr/bin/mktemp "$@") || exit 1
+if [ -f "$path" ]; then echo "$path" >> "$TEMP_LOG"; fi
+echo "$path"
+""")
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("TEMP_LOG", str(log))
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    return lambda: [Path(line) for line in log.read_text().splitlines()]
