@@ -246,6 +246,14 @@ def test_missing_token_refuses_before_any_ssh(tmp_path):
         assert "STEP 1 FAILED" in result.stderr and not calls
 
 
+@pytest.mark.parametrize("value", ["bad token", "short", "tok\nen12345678", "x$(id)abcdefgh"])
+def test_malformed_token_refuses_before_any_ssh(tmp_path, value):
+    result, calls = run(tmp_path, "ok", token=value)
+    assert result.returncode != 0 and "invalid format" in result.stderr
+    assert "STEP 1 FAILED" in result.stderr and not calls
+    assert value not in result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("env,message", [
     ({"G_USER": "403"}, "refused by GET /api/user"),
     ({"G_USER": "401"}, "refused by GET /api/user"),

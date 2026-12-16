@@ -104,6 +104,8 @@ remote() {
 source "$(dirname "${BASH_SOURCE[0]}")/lib-grafana-query.sh"
 expected_url="http://$alias_name:8086"
 datasource_uids=(influxdb-pfsense influxdb-unifi)
+# Format check before the first SSH call, so a malformed token never reaches a remote step.
+_grafana_token_ok || preflight_fail 'GRAFANA_VERIFY_TOKEN has an invalid format (expected a Grafana service account token)'
 
 cf="$compose_dir/$compose_file"
 remote "[ -f '$cf' ] && [ ! -L '$cf' ]" ||
