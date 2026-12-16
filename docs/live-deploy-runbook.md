@@ -1018,17 +1018,38 @@ bash scripts/live-deploy/apply-influx-alias.sh --apply \
    backup when replacing an existing file. It skips identical writes.
 5. Restart only Grafana even if the file was identical. Compare the installed
    SHA-256 with the file inside Grafana at the recorded mount destination.
-   Poll up to 30 times for both `/api/health` database status `ok` and a
-   `provisioning.datasources` log message for each repository datasource
-   since this restart matching
-   `inserting datasource from configuration` or
-   `updating datasource from configuration`. Require an explicit `uid` field
-   matching the exact expected UID. A matching name alone is insufficient.
-   Missing evidence triggers rollback, including when the logging level
-   hides those messages.
-   Provisioning and alert rule evaluation errors also trigger rollback.
-   These checks use no Grafana credentials and cannot verify individual
-   datasource queries.
+   Poll up to 30 times for `/api/health` database status `ok`, then reject
+   provisioning and alert rule evaluation errors in the logs since this
+   restart. Grafana 12.4 logs the datasource update at debug level only, so
+   the tool does not wait for a log line. Instead, for each alert datasource
+   (`influxdb-pfsense`, `influxdb-unifi`) it requires `GET
+   /api/datasources/uid/<uid>` to return a `url` equal to
+   `http://<alias>:8086` and `POST /api/ds/query` (`SHOW MEASUREMENTS LIMIT
+   1`) to answer HTTP 200 with no per-query error and at least one row. It
+   tries up to 5 times with `APPLY_POLL_SLEEP` between rounds. Any failure
+   triggers the rollback below. Output shows only the HTTP status, an error
+   class and a row count, never a response body.
+
+#### Verification token
+
+Apply needs a read-only Grafana Viewer service account token (the same kind
+as `GRAFANA_VIEWER_TOKEN` above) in the operator environment variable
+`GRAFANA_VERIFY_TOKEN`. Load it from the secret manager into the environment
+of the one command, never into a file, an argument or shell history:
+
+```bash
+GRAFANA_VERIFY_TOKEN="$(your-secret-manager-read grafana-viewer-token)" \
+  bash scripts/live-deploy/apply-influx-alias.sh --apply ...
+```
+
+The tool sends it only on SSH stdin as one `Authorization` header line read by
+`curl -H @-` inside the Grafana container. It is never in a command line, a
+log or an error message. A missing or malformed token stops the run before
+any SSH call. Before any change, preflight proves the method: `GET /api/user`
+must return 200, `GET` of both datasources must return 200, and the query
+endpoint must answer 200, or 400 with a per-query error (today's expected
+state when the datasource address is wrong). HTTP 401 or 403 at any of these
+steps refuses the run with no remote change.
 
 Success prints `Compose alias and Grafana datasource applied and verified.`
 

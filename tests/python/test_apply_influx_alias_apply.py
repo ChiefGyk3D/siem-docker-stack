@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+import grafana_fakes as gf
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/live-deploy/apply-influx-alias.sh"
 CID = "a" * 64
@@ -20,6 +22,10 @@ with open(os.environ['FAKE_SSH_LOG'], 'a') as log:
     log.write(command + '\\n')
 if scenario == 'ssh_down':
     sys.exit(255)
+if ' curl ' in command:
+    import shlex
+    words = shlex.split(command)
+    os.execv(sys.executable, [sys.executable, os.environ['FAKE_GRAFANA'], *words[words.index('curl') + 1:]])
 if "compose -f 'docker-compose.yml' ps -q" in command:
     if scenario == 'no_container':
         sys.exit(0)
@@ -79,13 +85,19 @@ DS = "/srv/grafana/provisioning/datasources"
 PARENT = ("/srv/grafana/provisioning", "/etc/grafana/provisioning")
 
 
-def run(tmp_path, scenario, mounts=((DS, "/etc/grafana/provisioning/datasources"),), directory=DS, extra=()):
+def run(tmp_path, scenario, mounts=((DS, "/etc/grafana/provisioning/datasources"),), directory=DS, extra=(),
+        token=gf.TOKEN, **grafana_env):
     log = tmp_path / "calls"
     ssh = tmp_path / "ssh"
     ssh.write_text(FAKE_SSH)
     ssh.chmod(0o755)
     env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}",
-               MOUNTS=json.dumps(mounts), FAKE_SSH_LOG=str(log), SCENARIO=scenario, CID=CID, OTHER=OTHER)
+               MOUNTS=json.dumps(mounts), FAKE_SSH_LOG=str(log), SCENARIO=scenario, CID=CID, OTHER=OTHER,
+               **gf.base_env(tmp_path, gf.write_fake(tmp_path)), **grafana_env)
+    if token is None:
+        env.pop("GRAFANA_VERIFY_TOKEN")
+    else:
+        env["GRAFANA_VERIFY_TOKEN"] = token
     result = subprocess.run(
         ["bash", str(SCRIPT), "--apply", "--host", "user@example", "--key", "/example/key",
          "--compose-dir", "/example/compose", "--service", "influxdb",
@@ -110,9 +122,9 @@ def test_preflight_passes_then_attempts_backup_checksum(tmp_path):
     result, calls = run(tmp_path, "ok")
     assert "Preflight passed." in result.stdout
     assert result.returncode != 0
-    assert len(calls) == 11
-    assert "sha256sum" in calls[10]
-    assert_read_only(calls[:10])
+    assert len(calls) == 16
+    assert "sha256sum" in calls[15]
+    assert_read_only(calls[:15])
 
 
 @pytest.mark.parametrize("mounts,expected", [
@@ -206,3 +218,54 @@ def test_reject_editor_names_before_ssh(tmp_path, option, value):
     result, calls = run(tmp_path, "ok", extra=(option, value))
     assert result.returncode != 0 and "Invalid" in result.stderr
     assert not calls
+
+
+def grafana_calls(calls):
+    return [call for call in calls if " curl " in call]
+
+
+def test_preflight_proves_the_verification_method_first(tmp_path):
+    # Today's live state: the url is wrong and the query fails downstream (400).
+    result, calls = run(tmp_path, "ok")
+    assert "Preflight passed." in result.stdout
+    paths = [c.split("http://localhost:3000")[1].split("'")[0] for c in grafana_calls(calls)]
+    assert paths == ["/api/user", "/api/datasources/uid/influxdb-pfsense", "/api/ds/query",
+                     "/api/datasources/uid/influxdb-unifi", "/api/ds/query"]
+    assert gf.TOKEN not in "".join(calls) + result.stdout + result.stderr
+
+
+def test_preflight_accepts_a_working_query(tmp_path):
+    result, _ = run(tmp_path, "ok", G_QUERY_PRE="ok")
+    assert "Preflight passed." in result.stdout
+
+
+def test_missing_token_refuses_before_any_ssh(tmp_path):
+    for value in (None, ""):
+        result, calls = run(tmp_path, "ok", token=value)
+        assert result.returncode != 0 and "GRAFANA_VERIFY_TOKEN" in result.stderr
+        assert "STEP 1 FAILED" in result.stderr and not calls
+
+
+@pytest.mark.parametrize("env,message", [
+    ({"G_USER": "403"}, "refused by GET /api/user"),
+    ({"G_USER": "401"}, "refused by GET /api/user"),
+    ({"G_DS": "403"}, "cannot read datasource"),
+    ({"G_QUERY_PRE": "403"}, "query endpoint did not answer"),
+    ({"G_QUERY_PRE": "401"}, "query endpoint did not answer"),
+    ({"G_QUERY_PRE": "500"}, "query endpoint did not answer"),
+    ({"G_QUERY_PRE": "html"}, "query endpoint did not answer"),
+])
+def test_preflight_refuses_a_token_that_cannot_verify(tmp_path, env, message):
+    result, calls = run(tmp_path, "ok", **env)
+    assert result.returncode != 0
+    assert "PREFLIGHT FAILED" in result.stderr and message in result.stderr
+    assert "STEP 1 FAILED" in result.stderr
+    assert "Preflight passed." not in result.stdout and "Step 2" not in result.stdout
+    assert gf.TOKEN not in "".join(calls) + result.stdout + result.stderr
+    assert_read_only(calls)
+    assert not any("sha256sum" in call for call in calls[-1:])
+
+
+def test_wrong_token_is_refused_in_preflight(tmp_path):
+    result, _ = run(tmp_path, "ok", token="glsa_someOTHERtoken0123456789")
+    assert result.returncode != 0 and "refused by GET /api/user" in result.stderr
