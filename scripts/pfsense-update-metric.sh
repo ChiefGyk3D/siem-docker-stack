@@ -7,11 +7,16 @@
 # in the catalog). It prints metrics on stdout and nothing else. It never
 # installs, upgrades or rewrites anything.
 #
-# Success: six update lines plus the health metric, exit 0:
+# Success: six update lines, one informational count line and the health
+# metric, exit 0:
 #   pfsense_update_pending,kind=core,security=false value=1i
+#   pfsense_update_unoffered value=1i
 #   pfsense_update_check_success value=1i
 # kind is core|kernel|package, security is true|false (best effort: true when
-# the `pfSense-upgrade -c` text mentions "security").
+# the `pfSense-upgrade -c` text mentions "security"). kind=package is 1 only
+# for add-on packages named pfSense-pkg-*. Any other newer catalog package
+# (base dependencies the updater does not offer) is counted in
+# pfsense_update_unoffered, which no alert rule reads (issue #299).
 #
 # Failure (a command is missing or fails, or a package name has unexpected
 # characters): prints only `pfsense_update_check_success value=0i` and exits
@@ -60,6 +65,7 @@ pending=$(pkg-static version -qRl '<' 2>/dev/null) || fail "pkg-static version f
 core=0
 kernel=0
 package=0
+unoffered=0
 security=false
 
 # Classify the pfSense-upgrade text. Only two shapes are understood: the
@@ -144,7 +150,10 @@ EOL
         pfSense-kernel-*) kernel=1 ;;
         pfSense-[0-9]* | pfSense-base-* | pfSense-boot-* | pfSense-default-config-* | \
             pfSense-system-* | pfSense-rc-* | php*-pfSense-module-*) core=1 ;;
-        *) package=1 ;;
+        pfSense-pkg-*) package=1 ;;
+        # Base dependencies (strongswan, nginx, php85, ...) ship with a release
+        # and are not offered by the updater: count, never page (issue #299).
+        *) unoffered=$((unoffered + 1)) ;;
     esac
 done <<EOF
 $pending
@@ -164,5 +173,6 @@ emit() {
 emit core "$core"
 emit kernel "$kernel"
 emit package "$package"
+printf 'pfsense_update_unoffered value=%di\n' "$unoffered"
 printf 'pfsense_update_check_success value=1i\n'
 exit 0

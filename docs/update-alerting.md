@@ -138,7 +138,8 @@ if the metrics stop arriving.
 Metric `pfsense_update_pending`: gauge, `value` 0 or 1, tags `kind`
 (`core`, `kernel`, `package`) and `security` (`true`, `false`). Metric
 `pfsense_update_check_success`: 1 when both checks ran, 0 when one failed.
-On success the script prints all six update series plus the health metric. On
+On success the script prints all six update series, the informational
+`pfsense_update_unoffered` count and the health metric. On
 any failure (a missing or failing `pfSense-upgrade -c` or
 `pkg-static version -qRl '<'`, or an unexpected package line) it prints only
 `pfsense_update_check_success value=0i` and exits non-zero, never zero-valued
@@ -146,6 +147,19 @@ update metrics. Telegraf may drop the output of a command that exits
 non-zero; that is why the health rule also alerts on missing data. The
 `security` tag is a best-effort match on the word "security" in the
 `pfSense-upgrade -c` text.
+
+`kind=package` is 1 only when a newer catalog version exists for an add-on
+package named `pfSense-pkg-*`, which Package Manager offers. Any other newer
+catalog package (for example `strongswan`, `nginx` or `php85`) is a base
+dependency that ships with the next pfSense Plus release and that the updater
+does not offer. It is not a pending update and cannot be installed through the
+supported path, so it must not page. The script counts these lines in
+`pfsense_update_unoffered value=N` (0 when none), printed on success only,
+just before the health metric. No alert rule reads it; it stays visible in
+InfluxDB without paging. Trade-off: a base dependency fix that the vendor puts
+in the catalog without a release no longer pages. It is still counted in
+`pfsense_update_unoffered`, and the release itself is detected as a core
+update. Core, kernel and the repository-check helper handling are unchanged.
 
 `pfSense-upgrade -c` exits 2 when an update is pending. Real output seen on a
 live firewall (2026-11-26) was two lines, `>>> Updating repositories

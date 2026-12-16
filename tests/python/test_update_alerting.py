@@ -609,6 +609,10 @@ def _metrics(out):
         if line == "pfsense_update_check_success value=1i":
             res["ok"] = 1
             continue
+        mu = re.match(r"pfsense_update_unoffered value=(\d+)i$", line)
+        if mu:
+            res["unoffered"] = int(mu.group(1))
+            continue
         m = re.match(r"pfsense_update_pending,kind=(\w+),security=(\w+) value=(\d)i$", line)
         assert m, line
         res[(m.group(1), m.group(2))] = int(m.group(3))
@@ -637,6 +641,7 @@ def test_up_to_date_and_exact_argv(tmp_path):
     assert r.returncode == 0
     m = _metrics(r.stdout)
     assert m.pop("ok") == 1
+    assert m.pop("unoffered") == 0
     assert len(m) == 6 and sum(m.values()) == 0
     assert calls == ["pfSense-upgrade -c", "pkg-static version -qRl <"]
 
@@ -651,6 +656,7 @@ def test_pfsense_repoc_healthy_output(tmp_path):
     assert r.returncode == 0
     m = _metrics(r.stdout)
     assert m.pop("ok") == 1
+    assert m.pop("unoffered") == 0
     assert len(m) == 6 and sum(m.values()) == 0
 
 
@@ -660,6 +666,7 @@ def test_repoc_package_alone_is_not_pending(tmp_path):
     assert r.returncode == 0
     m = _metrics(r.stdout)
     assert m.pop("ok") == 1
+    assert m.pop("unoffered") == 0
     assert len(m) == 6 and sum(m.values()) == 0
 
 
@@ -812,11 +819,51 @@ def test_real_pkg_version_output_is_classified(tmp_path):
     assert m.pop("ok") == 1
     assert m[("core", "false")] == 1 and m[("kernel", "false")] == 1
     assert m[("package", "false")] == 1 and m[("core", "true")] == 0
+    # nginx, php85, php85-bcmath and php85-pdo_sqlite are base packages.
+    assert m["unoffered"] == 4
+
+
+def test_real_plus_26_07_2_up_to_date_with_unoffered_strongswan(tmp_path):
+    # Observed on pfSense Plus 26.07.2 (issue #299): the updater says the
+    # system is up to date, the catalog holds a newer strongswan.
+    up = ">>> Updating repositories metadata...done.\nYour system is up to date"
+    pkg = ("pfSense-repoc-20261119.174039      <\n"
+           "strongswan-6.1.0_2                 <\n")
+    r, _ = _run(tmp_path, up, pkg)
+    assert r.returncode == 0
+    lines = r.stdout.strip().splitlines()
+    assert lines[-2:] == ["pfsense_update_unoffered value=1i",
+                          "pfsense_update_check_success value=1i"]
+    m = _metrics(r.stdout)
+    assert m["unoffered"] == 1 and m["ok"] == 1
+    assert all(v == 0 for k, v in m.items() if isinstance(k, tuple))
+
+
+def test_unoffered_is_zero_when_none(tmp_path):
+    r, _ = _run(tmp_path, "Your system is up to date", "")
+    assert "pfsense_update_unoffered value=0i" in r.stdout.splitlines()
+
+
+def test_unoffered_not_printed_on_failure(tmp_path):
+    r, _ = _run(tmp_path, "Your system is up to date",
+                "strongswan-6.1.0_2   <\nbad line here extra  <\n")
+    assert r.returncode != 0
+    assert r.stdout == "pfsense_update_check_success value=0i\n"
+
+
+def test_no_alert_rule_reads_unoffered():
+    d = REPO_ROOT / "docker/grafana/provisioning/alerting"
+    files = [f for f in d.rglob("*") if f.is_file()]
+    assert files
+    assert any("pfsense_update_pending" in f.read_text(encoding="utf-8") for f in files)
+    for f in files:
+        assert "pfsense_update_unoffered" not in f.read_text(encoding="utf-8"), f
 
 
 @pytest.mark.parametrize("line,kind", [
-    ("nginx-1.30.6_16,3   <", "package"),
-    ("php85-8.5.12   <", "package"),
+    ("nginx-1.30.6_16,3   <", "unoffered"),
+    ("php85-8.5.12   <", "unoffered"),
+    ("strongswan-6.1.0_2   <", "unoffered"),
     ("pfSense-pkg-Nexus-26.07.1_3   <", "package"),
     ("pfSense-26.07.1   <", "core"),
     ("pfSense-base-26.07.1   <", "core"),
@@ -833,7 +880,8 @@ def test_pkg_classification(tmp_path, line, kind):
     assert r.returncode == 0
     m = _metrics(r.stdout)
     got = {k for k in ("core", "kernel", "package") if m[(k, "false")] == 1}
-    assert got == {kind}
+    assert got == (set() if kind == "unoffered" else {kind})
+    assert m["unoffered"] == (1 if kind == "unoffered" else 0)
 
 
 @pytest.mark.parametrize("pkg_out", [
