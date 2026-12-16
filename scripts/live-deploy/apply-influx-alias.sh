@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Fail closed under shell tracing: xtrace would print the token on the first
+# line that expands it. This runs before any line that touches the token.
+case $- in
+    *x*)
+        printf '%s\n' 'Refusing to run with shell tracing on (bash -x, set -x or SHELLOPTS=xtrace) because it would print the Grafana token.' >&2
+        exit 2
+        ;;
+esac
+
 # Keep the Grafana token out of every child process. Before any subprocess,
 # move it from the exported operator variable to a private shell variable and
 # drop the exported one. The operator interface stays GRAFANA_VERIFY_TOKEN.
@@ -103,7 +112,7 @@ remote() {
 # shellcheck source=lib-grafana-query.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-grafana-query.sh"
 expected_url="http://$alias_name:8086"
-datasource_uids=(influxdb-pfsense influxdb-unifi)
+datasource_uids=() # filled from the parsed template manifest (expected.json) below
 # Format check before the first SSH call, so a malformed token never reaches a remote step.
 _grafana_token_ok || preflight_fail 'GRAFANA_VERIFY_TOKEN has an invalid format (expected a Grafana service account token)'
 
@@ -262,6 +271,18 @@ if not missing or len(missing) != len(sources) or any(not k or not v for k, v in
     sys.exit(1)
 json.dump(expected, sys.stdout)
 ' <"$template" >"$work/expected.json" || preflight_fail 'could not parse datasource names and UIDs with PyYAML'
+# One list for every check (preflight and post-restart): the template's UIDs.
+mapfile -t datasource_uids < <(python3 -I -c '
+import json
+import sys
+
+for uid in json.load(sys.stdin).values():
+    print(uid)
+' <"$work/expected.json") || preflight_fail 'could not read datasource UIDs from the template manifest'
+((${#datasource_uids[@]} > 0)) || preflight_fail 'the template manifest lists no datasource UID'
+for ds_uid in "${datasource_uids[@]}"; do
+    _grafana_uid_ok "$ds_uid" || preflight_fail 'a datasource UID in the template is outside the allowed charset'
+done
 # Prove the verification method works before anything changes. The query may
 # fail at a datasource level now (the live address can be wrong), but the
 # endpoint must answer, and the token must be valid and able to read both.

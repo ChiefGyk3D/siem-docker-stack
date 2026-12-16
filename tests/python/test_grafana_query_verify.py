@@ -141,6 +141,37 @@ def test_url_refused_prints_no_url(tmp_path, status):
     assert f"status={status} class=auth" in result.stderr
 
 
+TRACE_DRIVER = """set -euo pipefail
+grafana=grafana REMOTE_TIMEOUT=30 host=user@example key=/example/key
+remote() { timeout "${2:-$REMOTE_TIMEOUT}" ssh -i "$key" -o BatchMode=yes -- "$host" "$1"; }
+grafana_token_private=${GRAFANA_VERIFY_TOKEN-}
+unset GRAFANA_VERIFY_TOKEN
+source "$LIB"
+set -x
+"$@"
+"""
+
+
+@pytest.mark.parametrize("function,args", [
+    ("grafana_datasource_query_check", ("influxdb-pfsense",)),
+    ("grafana_datasource_url", ("influxdb-pfsense",)),
+    ("grafana_token_check", ()),
+    ("_grafana_token_ok", ()),
+])
+def test_functions_refuse_under_xtrace_without_expanding_the_token(tmp_path, function, args):
+    ssh = tmp_path / "ssh"
+    ssh.write_text(FAKE_SSH)
+    ssh.chmod(0o755)
+    fake = gf.write_fake(tmp_path)
+    environment = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", LIB=str(LIB),
+                       **gf.base_env(tmp_path, fake), G_RESTARTED="1")
+    result = subprocess.run(["bash", "-c", TRACE_DRIVER, "driver", function, *args], capture_output=True,
+                            text=True, env=environment, timeout=30)
+    assert result.returncode == 1
+    assert gf.TOKEN not in result.stdout + result.stderr
+    assert not (tmp_path / "ssh.log").exists()
+
+
 def test_user_check(tmp_path):
     ok, _ = call(tmp_path, "grafana_token_check")
     assert ok.returncode == 0

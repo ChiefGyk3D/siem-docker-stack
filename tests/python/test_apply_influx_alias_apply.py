@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -86,7 +87,7 @@ PARENT = ("/srv/grafana/provisioning", "/etc/grafana/provisioning")
 
 
 def run(tmp_path, scenario, mounts=((DS, "/etc/grafana/provisioning/datasources"),), directory=DS, extra=(),
-        token=gf.TOKEN, **grafana_env):
+        token=gf.TOKEN, script=SCRIPT, bash_flags=(), **grafana_env):
     log = tmp_path / "calls"
     ssh = tmp_path / "ssh"
     ssh.write_text(FAKE_SSH)
@@ -99,7 +100,7 @@ def run(tmp_path, scenario, mounts=((DS, "/etc/grafana/provisioning/datasources"
     else:
         env["GRAFANA_VERIFY_TOKEN"] = token
     result = subprocess.run(
-        ["bash", str(SCRIPT), "--apply", "--host", "user@example", "--key", "/example/key",
+        ["bash", *bash_flags, str(script), "--apply", "--host", "user@example", "--key", "/example/key",
          "--compose-dir", "/example/compose", "--service", "influxdb",
          "--grafana-container", "grafana", "--network", "example-network",
          "--datasources-dir", directory, *extra],
@@ -277,3 +278,85 @@ def test_preflight_refuses_a_token_that_cannot_verify(tmp_path, env, message):
 def test_wrong_token_is_refused_in_preflight(tmp_path):
     result, _ = run(tmp_path, "ok", token="glsa_someOTHERtoken0123456789")
     assert result.returncode != 0 and "refused by GET /api/user" in result.stderr
+
+
+TEMPLATE = ROOT / "docker/grafana/provisioning/datasources/alerting-influx.yml"
+
+
+def tree_with_template(tmp_path, transform):
+    """Copy the tool tree with a modified datasource template; return the script path."""
+    live = tmp_path / "tree/scripts/live-deploy"
+    live.parent.mkdir(parents=True)
+    shutil.copytree(SCRIPT.parent, live)
+    target = tmp_path / "tree/docker/grafana/provisioning/datasources"
+    target.mkdir(parents=True)
+    (target / "alerting-influx.yml").write_text(transform(TEMPLATE.read_text()))
+    return live / SCRIPT.name
+
+
+def datasource_paths(calls):
+    return [c.split("http://localhost:3000")[1].split("'")[0] for c in grafana_calls(calls)]
+
+
+def test_template_with_a_third_uid_is_checked_for_all_three(tmp_path):
+    extra = (
+        "\n  - name: InfluxDB-third-alerts\n    uid: influxdb-third\n    type: influxdb\n"
+        "    access: proxy\n    url: $INFLUXDB_ALERTING_URL\n    database: third\n"
+    )
+    script = tree_with_template(tmp_path, lambda text: text.rstrip("\n") + "\n" + extra)
+    result, calls = run(tmp_path, "ok", script=script)
+    assert "Preflight passed." in result.stdout, result.stderr
+    paths = datasource_paths(calls)
+    assert "/api/datasources/uid/influxdb-third" in paths
+    assert paths.count("/api/ds/query") == 3
+
+
+def test_renamed_uid_is_checked_under_the_new_name(tmp_path):
+    script = tree_with_template(tmp_path, lambda text: text.replace("influxdb-unifi", "influxdb-unifi-v2"))
+    result, calls = run(tmp_path, "ok", script=script)
+    assert "Preflight passed." in result.stdout, result.stderr
+    paths = datasource_paths(calls)
+    assert "/api/datasources/uid/influxdb-unifi-v2" in paths
+    assert "/api/datasources/uid/influxdb-unifi" not in paths
+
+
+def test_empty_datasource_list_refuses(tmp_path):
+    script = tree_with_template(tmp_path, lambda text: "apiVersion: 1\n\ndatasources: []\n")
+    result, calls = run(tmp_path, "ok", script=script)
+    assert result.returncode != 0
+    assert "PREFLIGHT FAILED" in result.stderr and "STEP 1 FAILED" in result.stderr
+    assert "Preflight passed." not in result.stdout
+    assert not datasource_paths(calls)
+    assert_read_only(calls)
+
+
+@pytest.mark.parametrize("bad", ["a b", "a" * 41, "dollar$x", "semi;x"])
+def test_uid_outside_the_charset_refuses(tmp_path, bad):
+    script = tree_with_template(tmp_path, lambda text: text.replace("influxdb-unifi", f'"{bad}"'))
+    result, calls = run(tmp_path, "ok", script=script)
+    assert result.returncode != 0
+    assert "PREFLIGHT FAILED" in result.stderr and "datasource UID" in result.stderr
+    assert not datasource_paths(calls)
+    assert_read_only(calls)
+
+
+def test_xtrace_flag_refuses_and_never_prints_the_token(tmp_path):
+    result, calls = run(tmp_path, "ok", bash_flags=("-x",))
+    assert result.returncode == 2
+    assert "shell tracing" in result.stderr and "token" in result.stderr
+    assert gf.TOKEN not in result.stdout + result.stderr
+    assert not calls
+
+
+def test_inherited_xtrace_refuses_and_never_prints_the_token(tmp_path):
+    result, calls = run(tmp_path, "ok", SHELLOPTS="xtrace")
+    assert result.returncode == 2
+    assert "shell tracing" in result.stderr
+    assert gf.TOKEN not in result.stdout + result.stderr
+    assert not calls
+
+
+def test_normal_run_is_not_blocked_by_the_trace_guard(tmp_path):
+    result, _ = run(tmp_path, "ok")
+    assert "Preflight passed." in result.stdout
+    assert "shell tracing" not in result.stderr

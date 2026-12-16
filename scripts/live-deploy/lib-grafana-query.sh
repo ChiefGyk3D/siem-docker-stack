@@ -11,7 +11,9 @@
 # of an error message. The raw response is parsed by python3 -I and only the
 # status, an error class and a row count are printed.
 
+# Every function that expands the token refuses under xtrace, which would print it.
 _grafana_token_ok() {
+    [[ $- != *x* ]] || return 1
     [[ -n ${grafana_token_private-} && ${grafana_token_private} =~ ^[A-Za-z0-9_.=-]{8,512}$ ]]
 }
 
@@ -97,6 +99,10 @@ report("ok" if rows >= 1 else "empty", rows)
 # parsed summary (or the url) and returns 0 only on success.
 _grafana_call() {
     local mode=$1 method=$2 path=$3 body=${4-} raw cmd
+    if [[ $- == *x* ]]; then
+        printf '%s\n' 'Refusing to use the Grafana token with shell tracing on.' >&2
+        return 1
+    fi
     if ! _grafana_token_ok; then
         printf '%s\n' 'GRAFANA_VERIFY_TOKEN is missing or has an invalid format.' >&2
         return 1
