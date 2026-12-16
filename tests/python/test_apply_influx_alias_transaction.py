@@ -779,6 +779,20 @@ def test_observe_wait_is_bounded_and_validated(tmp_path):
     assert result.returncode == 1 and "Invalid APPLY_OBSERVE_WAIT" in result.stderr
 
 
+def test_token_is_not_in_any_child_environment_when_private_name_is_inherited(tmp_path):
+    # bash keeps an inherited variable's export flag on assignment: a
+    # pre-exported grafana_token_private must not carry the token to children.
+    result, _, _ = run(tmp_path, grafana_token_private="old")
+    assert result.returncode == 0, result.stderr
+    dumps = sorted((tmp_path / "log").glob("env.*"))
+    assert {d.name for d in dumps} >= {"env.ssh", "env.docker", "env.timeout", "env.python3"}
+    for dump in dumps:
+        text = dump.read_text()
+        assert text.strip(), dump.name
+        assert "grafana_token_private" not in text, dump.name
+        assert gf.TOKEN not in text, dump.name
+
+
 def test_token_is_not_in_any_child_environment(tmp_path):
     result, _, _ = run(tmp_path)
     assert result.returncode == 0, result.stderr

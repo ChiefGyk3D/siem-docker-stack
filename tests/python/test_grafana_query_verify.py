@@ -64,6 +64,12 @@ def query(tmp_path, case, uid="influxdb-pfsense", **env):
     ("no_frames", 1, "status=200 class=empty rows=0"),
     ("error200", 1, "status=200 class=query_error rows=0"),
     ("html", 1, "status=200 class=bad_response rows=0"),
+    ("status500_frames", 1, "status=200 class=query_error rows=0"),
+    ("no_status_ok", 0, "status=200 class=ok rows=1"),
+    ("ragged", 1, "status=200 class=bad_response rows=0"),
+    ("values_not_list", 1, "status=200 class=bad_response rows=0"),
+    ("column_not_list", 1, "status=200 class=bad_response rows=0"),
+    ("frames_not_list", 1, "status=200 class=bad_response rows=0"),
 ])
 def test_query_check_classifies_responses(tmp_path, case, rc, summary):
     result, _ = query(tmp_path, case)

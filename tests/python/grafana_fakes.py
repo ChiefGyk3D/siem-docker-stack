@@ -29,6 +29,14 @@ QUERY_EMPTY_COLUMNS = {"results": {"A": {"status": 200, "frames": [{
 QUERY_NO_FRAMES = {"results": {"A": {"status": 200, "frames": []}}}
 QUERY_200_WITH_ERROR = {"results": {"A": {"error": "boom", "status": 500, "frames": [{
     "data": {"values": [[1], ["cpu"]]}}]}}}
+QUERY_STATUS_500_WITH_FRAMES = {"results": {"A": {"status": 500, "frames": [{
+    "data": {"values": [["x"]]}}]}}}
+QUERY_NO_STATUS_OK = {"results": {"A": {"frames": [{"data": {"values": [[1], ["cpu"]]}}]}}}
+QUERY_RAGGED_COLUMNS = {"results": {"A": {"status": 200, "frames": [{
+    "data": {"values": [[1, 2], ["cpu"]]}}]}}}
+QUERY_VALUES_NOT_LIST = {"results": {"A": {"status": 200, "frames": [{"data": {"values": "x"}}]}}}
+QUERY_COLUMN_NOT_LIST = {"results": {"A": {"status": 200, "frames": [{"data": {"values": [[1], "cpu"]}}]}}}
+QUERY_FRAMES_NOT_LIST = {"results": {"A": {"status": 200, "frames": {"data": {"values": [[1]]}}}}}
 FORBIDDEN = {"message": "Permissions needed: datasources:query", "messageId": "accesscontrol.permissionDenied"}
 UNAUTHORIZED = {"message": "Unauthorized", "messageId": "auth.unauthorized"}
 SERVER_ERROR = {"message": "Internal Server Error"}
@@ -51,6 +59,12 @@ QUERY_CASES = {
     "no_frames": (200, QUERY_NO_FRAMES),
     "error200": (200, QUERY_200_WITH_ERROR),
     "html": (200, "<html>not json</html>"),
+    "status500_frames": (200, QUERY_STATUS_500_WITH_FRAMES),
+    "no_status_ok": (200, QUERY_NO_STATUS_OK),
+    "ragged": (200, QUERY_RAGGED_COLUMNS),
+    "values_not_list": (200, QUERY_VALUES_NOT_LIST),
+    "column_not_list": (200, QUERY_COLUMN_NOT_LIST),
+    "frames_not_list": (200, QUERY_FRAMES_NOT_LIST),
 }
 
 # The fake itself, written to disk by write_fake(). Environment:

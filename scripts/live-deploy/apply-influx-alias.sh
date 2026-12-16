@@ -5,7 +5,11 @@ set -euo pipefail
 # move it from the exported operator variable to a private shell variable and
 # drop the exported one. The operator interface stays GRAFANA_VERIFY_TOKEN.
 # No core dump may hold it either.
+# An inherited grafana_token_private keeps its export flag on assignment, so
+# drop it first and clear the flag after, before any child process.
+unset grafana_token_private
 grafana_token_private=${GRAFANA_VERIFY_TOKEN-}
+export -n grafana_token_private
 unset GRAFANA_VERIFY_TOKEN
 ulimit -c 0
 

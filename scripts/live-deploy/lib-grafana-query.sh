@@ -72,12 +72,23 @@ if status >= 500:
     report("server")
 if status != 200:
     report("client")
-rows = 0
-try:
-    values = result["frames"][0]["data"]["values"]
-    rows = max(len(col) for col in values if isinstance(col, list))
-except (KeyError, IndexError, TypeError, ValueError):
-    rows = 0
+if "status" in result and (type(result["status"]) is not int or result["status"] != 200):
+    report("query_error")
+frames = result.get("frames")
+if not isinstance(frames, list):
+    report("bad_response")
+if not frames:
+    report("empty")
+frame = frames[0]
+data = frame.get("data") if isinstance(frame, dict) else None
+values = data.get("values") if isinstance(data, dict) else None
+if not isinstance(values, list) or not all(isinstance(col, list) for col in values):
+    report("bad_response")
+if not values:
+    report("empty")
+if len({len(col) for col in values}) != 1:
+    report("bad_response")
+rows = len(values[0])
 report("ok" if rows >= 1 else "empty", rows)
 ' "$1"
 }
