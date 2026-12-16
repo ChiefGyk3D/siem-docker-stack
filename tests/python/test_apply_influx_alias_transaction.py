@@ -9,10 +9,13 @@ import fcntl
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+
+import grafana_fakes as gf
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/live-deploy/apply-influx-alias.sh"
@@ -20,6 +23,8 @@ OLD = "a" * 64
 NEW = "c" * 64
 OTHER = "b" * 64
 ALIAS = "siem-influxdb"
+REAL_TIMEOUT = shutil.which("timeout")
+REAL_PYTHON3 = shutil.which("python3")
 
 TEMPLATE = ROOT / "docker/grafana/provisioning/datasources/alerting-influx.yml"
 RENDERED = TEMPLATE.read_text().replace("$INFLUXDB_ALERTING_URL", f"http://{ALIAS}:8086")
@@ -42,6 +47,7 @@ FAKE_SSH = r"""#!/usr/bin/env bash
 umask 022
 cmd=${@: -1}
 echo "$cmd" >> "$FAKE_LOG/ssh"
+/usr/bin/env >> "$FAKE_LOG/env.ssh"
 lock=$FAKE_LOG/lock
 cmd=${cmd//\/run\/siem-influx-alias.lock/$lock}
 if [[ $SCENARIO == swap_backup && $cmd == *"cp -p"* ||
@@ -102,6 +108,7 @@ fi
 
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 echo "$*" >> "$FAKE_LOG/docker"
+/usr/bin/env >> "$FAKE_LOG/env.docker"
 cf="$COMPOSE_FILE"
 if [[ $1 == compose ]]; then
     [[ $2 == -f && $PWD/$3 == "$cf" ]] || exit 98
@@ -169,26 +176,27 @@ case "$1 $2" in
             provisioning*) echo 'logger=provisioning.datasources level=error msg="Unable to provision"' >&2 ;;
             evaluation) echo 'logger=ngalert.scheduler level=error msg="Failed to evaluate rule"' ;;
             logs_fail) exit 1 ;;
+            eval_after_queries)
+                # The first scan (right after the restart) is clean; the
+                # alert rule error is logged only by the later scan.
+                n=$(( $(cat "$FAKE_LOG/logs_count" 2>/dev/null || echo 0) + 1 ))
+                echo "$n" > "$FAKE_LOG/logs_count"
+                if (( n >= 2 )); then
+                    echo 'logger=ngalert.scheduler level=error msg="Failed to evaluate rule"'
+                fi ;;
         esac
     fi
-    if [[ $SCENARIO == no_evidence && ! -e "$FAKE_LOG/restoring" ]]; then
-        echo 'logger=provisioning.datasources level=info msg="finished"'
-        echo 'logger=other level=info msg="inserting datasource from configuration"'
-    elif [[ $SCENARIO == delayed && ! -e "$FAKE_LOG/delay" ]]; then
-        touch "$FAKE_LOG/delay"
-    else
-        msg='logger=provisioning.datasources level=info msg="inserting datasource from configuration"'
-        echo "$msg uid=influxdb-pfsense"
-        case "$SCENARIO" in
-            partial) echo "$msg uid=influxdb-unifi-other" ;;
-            wrong_uid) echo "$msg name=InfluxDB-UniFi-alerts uid=other" ;;
-            name_only) echo "$msg name=InfluxDB-UniFi-alerts" ;;
-            *) echo "$msg uid=influxdb-unifi" ;;
-        esac
-    fi
+    # Grafana 12.4 logs the provisioning update at debug level only, so the
+    # default log carries no datasource line at all.
+    echo 'logger=settings level=info msg="Starting"'
     echo 'logger=other level=error msg="unrelated"' ;;
 "exec "*)
     case "$*" in
+    *" curl "*)
+        # Grafana API through the fake: new datasource state only after the apply restart.
+        if [[ -e "$FAKE_LOG/start" && ! -e "$FAKE_LOG/restoring" ]]; then export G_RESTARTED=1; fi
+        shift 4
+        exec python3 "$FAKE_GRAFANA" "$@" ;;
     *sha256sum*)
         [[ $2 == grafana && ${@: -1} == /mounted/datasources/alerting-influx.yml ]] || exit 98
         if [[ $SCENARIO == stale_file && ! -e "$FAKE_LOG/restoring" ]]; then
@@ -232,7 +240,8 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def run(tmp_path, scenario="ok", corrupt_cp=0, compose_text=COMPOSE, lock_content=None, compose_file=None):
+def run(tmp_path, scenario="ok", corrupt_cp=0, compose_text=COMPOSE, lock_content=None, compose_file=None,
+        **grafana_env):
     file_args = ["--compose-file", compose_file] if compose_file else []
     compose_file = compose_file or "docker-compose.yml"
     bin_dir = tmp_path / "bin"
@@ -294,14 +303,21 @@ if [[ $* == *bak-snapshot-* ]]; then
 fi
 exec /bin/rm "$@"
 """
+    dumper = """#!/bin/sh
+/usr/bin/env >> "$FAKE_LOG/env.%s"
+exec %s "$@"
+"""
     for name, body in (("rm", remove), ("mv", move), ("ssh", FAKE_SSH), ("docker", FAKE_DOCKER), ("cp", FAKE_CP),
+                       ("timeout", dumper % ("timeout", REAL_TIMEOUT)),
+                       ("python3", dumper % ("python3", REAL_PYTHON3)),
                        ("sleep", "#!/bin/sh\nexit 0\n")):
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", FAKE_LOG=str(log),
                SCENARIO=scenario, DS=str(ds), OLD=OLD, NEW=NEW, OTHER=OTHER, ALIAS=ALIAS,
                COMPOSE_FILE=str(comp / compose_file), CORRUPT_CP=str(corrupt_cp),
-               REMOTE_TIMEOUT="1" if scenario in ("busy", "rollback_busy") else "60", APPLY_POLL_SLEEP="1", TMPDIR=str(tmp_path))
+               REMOTE_TIMEOUT="1" if scenario in ("busy", "rollback_busy") else "60", APPLY_POLL_SLEEP="1", TMPDIR=str(tmp_path),
+               **{**gf.base_env(log, gf.write_fake(log)), **grafana_env})
     if scenario == "busy":
         lock = (log / "lock").open("x")
         os.fchmod(lock.fileno(), 0o600)
@@ -327,7 +343,7 @@ exec /bin/rm "$@"
     for cmd in docker:
         if cmd.startswith("compose "):
             assert cmd.startswith(f"compose -f {compose_file} ")
-    docker = [cmd.replace(f"compose -f {compose_file} ", "compose ", 1) for cmd in docker]
+    docker = [cmd.replace(f"compose -f {compose_file} ", "compose ", 1) for cmd in docker if " curl " not in cmd]
     after = target.stat()
     assert (after.st_mode, after.st_uid, after.st_gid) == (before.st_mode, before.st_uid, before.st_gid)
     return result, comp, docker
@@ -346,9 +362,9 @@ def test_happy_path_applies_alias_then_datasource(tmp_path):
     assert backup.read_text() == ORIGINAL
     assert (tmp_path / "log/snapshots").read_text() == RENDERED
     assert "getent hosts" in docker[docker.index("restart grafana") - 1]
-    assert "sha256sum" in docker[-3]
-    assert "/api/health" in docker[-2]
-    assert docker[-1] == "logs --since 2026-01-01T00:00:01Z grafana"
+    assert "sha256sum" in docker[-4]
+    assert "/api/health" in docker[-3]
+    assert docker[-2] == docker[-1] == "logs --since 2026-01-01T00:00:01Z grafana"
     assert "ROLLED BACK" not in result.stdout + result.stderr
     live = (comp / "docker-compose.yml").read_text()
     assert ALIAS in live
@@ -434,7 +450,7 @@ def test_unchanged_still_checks_grafana(tmp_path):
 
 @pytest.mark.parametrize("scenario", ["provisioning", "evaluation", "timeout", "logs_fail",
                                       "provisioning_unchanged", "install_refused", "restart_fails",
-                                      "stale_file", "no_evidence"])
+                                      "stale_file"])
 def test_grafana_failure_restores_before_compose(tmp_path, scenario):
     result, comp, docker = run(tmp_path, scenario)
     assert result.returncode == 1 and "ROLLED BACK" in result.stderr, result.stderr
@@ -484,11 +500,6 @@ def test_snapshot_retained_if_recovery_fails(tmp_path):
     assert snapshot.read_text() == ORIGINAL
 
 
-def test_waits_for_positive_evidence(tmp_path):
-    result, _, docker = run(tmp_path, "delayed")
-    assert result.returncode == 0
-    assert sum(c.startswith("logs --since") for c in docker) == 2
-
 def test_bad_snapshot_stops_before_install(tmp_path):
     result, comp, docker = run(tmp_path, corrupt_cp=2)
     assert result.returncode == 1 and "could not verify datasource snapshot" in result.stderr
@@ -499,7 +510,7 @@ def test_bad_snapshot_stops_before_install(tmp_path):
     assert not list((tmp_path / "datasources").glob("*.bak-*"))
 
 
-@pytest.mark.parametrize("scenario", ["source_change", "type_change", "fewer", "partial", "wrong_uid", "name_only"])
+@pytest.mark.parametrize("scenario", ["source_change", "type_change", "fewer"])
 def test_identity_change_rolls_back(tmp_path, scenario):
     result, comp, _ = run(tmp_path, scenario)
     assert result.returncode == 1 and "ROLLED BACK" in result.stderr
@@ -609,6 +620,110 @@ def test_issue_accepts_idle_lock_and_marks_done(tmp_path, content):
     assert re.fullmatch(rb"done-[0-9a-f]{32}\n", (tmp_path / "log/lock").read_bytes())
 
 
+def grafana_requests(tmp_path):
+    """(method, path, uid) for every fake Grafana API call, in order."""
+    out = []
+    for line in (tmp_path / "log/docker").read_text().splitlines():
+        if " curl " not in line:
+            continue
+        path = line.split("http://localhost:3000")[1].split()[0].strip("'")
+        uid = re.search(r'"uid":"([^"]+)"', line)
+        out.append(("POST" if "-X POST" in line else "GET", path, uid.group(1) if uid else path.rsplit("/", 1)[-1]))
+    return out
+
+
+def post_restart(requests, minimum_preflight=5):
+    return requests[minimum_preflight:]
+
+
+def assert_token_unseen(tmp_path, result):
+    for name in ("docker", "ssh"):
+        assert gf.TOKEN not in (tmp_path / "log" / name).read_text()
+    assert gf.TOKEN not in result.stdout + result.stderr
+
+
+def test_success_queries_each_datasource_after_the_restart(tmp_path):
+    result, _, docker = run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    requests = grafana_requests(tmp_path)
+    assert requests[:5] == [("GET", "/api/user", "user"),
+                            ("GET", "/api/datasources/uid/influxdb-pfsense", "influxdb-pfsense"),
+                            ("POST", "/api/ds/query", "influxdb-pfsense"),
+                            ("GET", "/api/datasources/uid/influxdb-unifi", "influxdb-unifi"),
+                            ("POST", "/api/ds/query", "influxdb-unifi")]
+    assert [r[:2] for r in post_restart(requests)] == [
+        ("GET", "/api/datasources/uid/influxdb-pfsense"), ("POST", "/api/ds/query"),
+        ("GET", "/api/datasources/uid/influxdb-unifi"), ("POST", "/api/ds/query")]
+    # The checks run after the restart and its health and log checks.
+    restart = docker.index("restart grafana")
+    assert any("/api/health" in c for c in docker[restart:])
+    assert "query ok (status=200 class=ok rows=1)" in result.stdout
+    assert_token_unseen(tmp_path, result)
+
+
+def test_no_log_line_wait_remains():
+    text = (ROOT / "scripts/live-deploy/apply-influx-alias.sh").read_text()
+    assert "updating datasource from configuration" not in text
+    assert "inserting datasource from configuration" not in text
+
+
+@pytest.mark.parametrize("case", ["403", "401", "500", "downstream400", "empty", "no_frames", "html"])
+def test_query_failure_after_restart_rolls_back(tmp_path, case):
+    result, comp, docker = run(tmp_path, G_QUERY_POST=case)
+    assert result.returncode == 1 and "ROLLED BACK" in result.stderr, result.stderr
+    assert "query failed" in result.stderr
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+    assert (tmp_path / "datasources/alerting-influx.yml").read_text() == ORIGINAL
+    assert docker.count("restart grafana") == 2
+    assert_token_unseen(tmp_path, result)
+    assert "connection refused" not in result.stdout + result.stderr
+
+
+def test_url_mismatch_rolls_back_without_querying(tmp_path):
+    result, comp, _ = run(tmp_path, G_URL_POST=gf.OLD_URL)
+    assert result.returncode == 1 and "ROLLED BACK" in result.stderr, result.stderr
+    assert "url check failed" in result.stderr
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+    requests = post_restart(grafana_requests(tmp_path))
+    assert len(requests) == 10 and all(r[0] == "GET" for r in requests)
+
+
+def test_retry_succeeds_on_the_third_try(tmp_path):
+    result, _, _ = run(tmp_path, G_QUERY_POST="flaky:2")
+    assert result.returncode == 0, result.stderr
+    assert "ROLLED BACK" not in result.stderr
+    queries = [r for r in post_restart(grafana_requests(tmp_path)) if r[0] == "POST"]
+    assert [q[2] for q in queries].count("influxdb-pfsense") == 3
+    assert [q[2] for q in queries].count("influxdb-unifi") == 3
+    assert "attempt 2 of 5" in result.stderr and "attempt 3 of 5" not in result.stderr
+
+
+def test_retry_exhausts_after_five_tries_and_rolls_back(tmp_path):
+    result, comp, _ = run(tmp_path, G_QUERY_POST="downstream400")
+    assert result.returncode == 1 and "ROLLED BACK" in result.stderr
+    queries = [r for r in post_restart(grafana_requests(tmp_path)) if r[0] == "POST"]
+    assert len(queries) == 10
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+    assert "Datasource url or query verification failed." in result.stderr
+
+
+@pytest.mark.parametrize("env,message", [
+    ({"G_USER": "403"}, "refused by GET /api/user"),
+    ({"G_DS": "403"}, "cannot read datasource"),
+    ({"G_QUERY_PRE": "403"}, "query endpoint did not answer"),
+    ({"GRAFANA_VERIFY_TOKEN": ""}, "GRAFANA_VERIFY_TOKEN"),
+])
+def test_preflight_refusal_changes_nothing(tmp_path, env, message):
+    result, comp, docker = run(tmp_path, **env)
+    assert result.returncode == 1 and "PREFLIGHT FAILED" in result.stderr and message in result.stderr
+    assert "STEP 1 FAILED" in result.stderr
+    assert not backups(comp) and (comp / "docker-compose.yml").read_text() == COMPOSE
+    assert not any(c.startswith(("compose up", "restart")) for c in docker)
+    assert not (tmp_path / "log/lock").exists()
+    if env.get("GRAFANA_VERIFY_TOKEN") != "":
+        assert_token_unseen(tmp_path, result)
+
+
 def test_late_apply_restart_refused_after_rollback(tmp_path):
     _, comp, docker = run(tmp_path, "late_restart")
     assert docker.count("restart grafana") == 1
@@ -637,3 +752,54 @@ def test_rollback_restores_snapshot_metadata(tmp_path, scenario):
     st = ds.stat()
     assert st.st_mode & 0o7777 == 0o640
     assert (st.st_uid, st.st_gid) == ((65534, 65534) if os.geteuid() == 0 else (os.geteuid(), os.getegid()))
+
+
+def test_evaluation_error_after_the_queries_rolls_back(tmp_path):
+    # Health and the first log scan are clean and every query succeeds, but a
+    # rule evaluation error shows up in the later scan.
+    result, comp, docker = run(tmp_path, "eval_after_queries")
+    assert result.returncode == 1 and "ROLLED BACK" in result.stderr, result.stderr
+    assert "query ok" in result.stdout
+    assert "Compose alias and Grafana datasource applied and verified." not in result.stdout
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+    assert (tmp_path / "datasources/alerting-influx.yml").read_text() == ORIGINAL
+    assert docker.count("restart grafana") == 2
+    assert (tmp_path / "log/logs_count").read_text().strip() == "2"
+
+
+def test_clean_logs_after_the_queries_still_succeed(tmp_path):
+    result, _, docker = run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert sum(c.startswith("logs --since") for c in docker) == 2
+    assert "ROLLED BACK" not in result.stderr
+
+
+def test_observe_wait_is_bounded_and_validated(tmp_path):
+    result, _, _ = run(tmp_path, APPLY_OBSERVE_WAIT="61")
+    assert result.returncode == 1 and "Invalid APPLY_OBSERVE_WAIT" in result.stderr
+
+
+def test_token_is_not_in_any_child_environment_when_private_name_is_inherited(tmp_path):
+    # bash keeps an inherited variable's export flag on assignment: a
+    # pre-exported grafana_token_private must not carry the token to children.
+    result, _, _ = run(tmp_path, grafana_token_private="old")
+    assert result.returncode == 0, result.stderr
+    dumps = sorted((tmp_path / "log").glob("env.*"))
+    assert {d.name for d in dumps} >= {"env.ssh", "env.docker", "env.timeout", "env.python3"}
+    for dump in dumps:
+        text = dump.read_text()
+        assert text.strip(), dump.name
+        assert "grafana_token_private" not in text, dump.name
+        assert gf.TOKEN not in text, dump.name
+
+
+def test_token_is_not_in_any_child_environment(tmp_path):
+    result, _, _ = run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    dumps = sorted((tmp_path / "log").glob("env.*"))
+    assert {d.name for d in dumps} >= {"env.ssh", "env.docker", "env.timeout", "env.python3"}
+    for dump in dumps:
+        text = dump.read_text()
+        assert text.strip(), dump.name
+        assert "GRAFANA_VERIFY_TOKEN" not in text, dump.name
+        assert gf.TOKEN not in text, dump.name

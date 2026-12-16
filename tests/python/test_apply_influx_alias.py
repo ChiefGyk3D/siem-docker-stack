@@ -15,7 +15,7 @@ def invoke(tmp_path, *extra, environment=None):
     marker = tmp_path / "ssh-called"
     ssh.write_text(f"#!/bin/sh\nprintf called > '{marker}'\nexit 99\n")
     ssh.chmod(0o755)
-    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}")
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", GRAFANA_VERIFY_TOKEN="glsa_TESTtoken0123456789abcdef")
     if environment:
         env.update(environment)
     args = ["bash", str(SCRIPT), "--host", "user@example", "--key", "/example/key",
@@ -33,7 +33,7 @@ def test_plan_never_calls_ssh(tmp_path):
     assert "plan" in result.stdout.lower()
     for step in ("alerting-influx.yml", "restart only Grafana", "/api/health",
                  "snapshot", "mount", "symlink", "database names", "SHA-256",
-                 "provisioning", "rule evaluation", "restore", "compose", "0600", "ticket", "explicit UID"):
+                 "provisioning", "rule evaluation", "restore", "compose", "0600", "ticket", "GRAFANA_VERIFY_TOKEN"):
         assert step in result.stdout
 
 

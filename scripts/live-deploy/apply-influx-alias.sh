@@ -1,6 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Fail closed under shell tracing: xtrace would print the token on the first
+# line that expands it. This runs before any line that touches the token.
+case $- in
+    *x*)
+        printf '%s\n' 'Refusing to run with shell tracing on (bash -x, set -x or SHELLOPTS=xtrace) because it would print the Grafana token.' >&2
+        exit 2
+        ;;
+esac
+
+# Keep the Grafana token out of every child process. Before any subprocess,
+# move it from the exported operator variable to a private shell variable and
+# drop the exported one. The operator interface stays GRAFANA_VERIFY_TOKEN.
+# No core dump may hold it either.
+# An inherited grafana_token_private keeps its export flag on assignment, so
+# drop it first and clear the flag after, before any child process.
+unset grafana_token_private
+grafana_token_private=${GRAFANA_VERIFY_TOKEN-}
+export -n grafana_token_private
+unset GRAFANA_VERIFY_TOKEN
+ulimit -c 0
+
 # Design: plan is entirely local. Arguments are restricted before any SSH call.
 host='' key='' compose_dir='' service='' grafana='' network='' datasources_dir=''
 compose_file=docker-compose.yml compose_network=
@@ -59,15 +80,23 @@ REMOTE_TIMEOUT=${REMOTE_TIMEOUT-60}
 poll_sleep=${APPLY_POLL_SLEEP-2}
 [[ $REMOTE_TIMEOUT =~ ^[1-9][0-9]{0,2}$ && $REMOTE_TIMEOUT -le 600 ]] || invalid REMOTE_TIMEOUT
 [[ $poll_sleep =~ ^[1-9][0-9]?$ && $poll_sleep -le 30 ]] || invalid APPLY_POLL_SLEEP
+# Seconds to let Grafana run alert rule evaluation cycles before the final log scan.
+observe_wait=${APPLY_OBSERVE_WAIT-15}
+[[ $observe_wait =~ ^[0-9]{1,2}$ && $observe_wait -le 60 ]] || invalid APPLY_OBSERVE_WAIT
 if [[ $mode == plan ]]; then
-    printf '%s\n' 'Plan: validate REMOTE_TIMEOUT (1-600) and APPLY_POLL_SLEEP (1-30), SSH, alias ownership, authentication, InfluxDB storage and Grafana mount against GF_PATHS_PROVISIONING.'
+    printf '%s\n' 'Plan: validate REMOTE_TIMEOUT (1-600), APPLY_POLL_SLEEP (1-30) and APPLY_OBSERVE_WAIT (0-60), SSH, alias ownership, authentication, InfluxDB storage and Grafana mount against GF_PATHS_PROVISIONING.'
     printf '%s\n' 'Plan: recheck regular compose file (no symlink) at backup (umask 077, verify 0600) and replacement. Check the ticket under lock for replacement and InfluxDB recreation. Verify mount type/source, database names and nondecreasing measurement counts per database.'
     printf '%s\n' 'Plan: after alias resolution, use flock and the ticket to create and verify a noclobber SHA-256 snapshot or record absence, then install alerting-influx.yml.'
     printf '%s\n' 'Plan: restart only Grafana, verify the mounted file SHA-256 and poll /api/health inside the container up to 30 times.'
-    printf '%s\n' 'Plan: require an explicit UID in provisioning logs since restart for each datasource (names alone never count) and reject provisioning or alert rule evaluation errors.'
+    printf '%s\n' 'Plan: reject provisioning or alert rule evaluation errors in the logs, then require each alert datasource url to equal the alias url and a datasource query through the Grafana API (GRAFANA_VERIFY_TOKEN, Viewer service account) to return rows, with up to 5 tries, then wait APPLY_OBSERVE_WAIT seconds (0-60) and scan the logs again.'
     printf '%s\n' 'Plan: on failure reacquire the same lock within REMOTE_TIMEOUT to revoke the ticket before restore or report ROLLBACK FAILED. Verify Grafana, restored compose and InfluxDB before locked snapshot cleanup.'
     exit 0
 fi
+[[ -n $grafana_token_private ]] || {
+    printf '%s\n' 'PREFLIGHT FAILED: set GRAFANA_VERIFY_TOKEN to a read-only Grafana Viewer service account token in the environment.' >&2
+    printf '%s\n' 'STEP 1 FAILED: no remote change was made.' >&2
+    exit 1
+}
 # Apply mode, step 1: read-only preflight. Nothing here changes the remote host.
 # Every value interpolated into a remote command was validated above.
 preflight_fail() {
@@ -79,6 +108,13 @@ remote() {
     timeout "${2:-$REMOTE_TIMEOUT}" ssh -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes \
         -o ConnectTimeout=10 -- "$host" "$1"
 }
+
+# shellcheck source=lib-grafana-query.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-grafana-query.sh"
+expected_url="http://$alias_name:8086"
+datasource_uids=() # filled from the parsed template manifest (expected.json) below
+# Format check before the first SSH call, so a malformed token never reaches a remote step.
+_grafana_token_ok || preflight_fail 'GRAFANA_VERIFY_TOKEN has an invalid format (expected a Grafana service account token)'
 
 cf="$compose_dir/$compose_file"
 remote "[ -f '$cf' ] && [ ! -L '$cf' ]" ||
@@ -211,6 +247,7 @@ script_dir=$(dirname "${BASH_SOURCE[0]}")
 # shellcheck source=lib-compose-alias.sh
 source "$script_dir/lib-compose-alias.sh"
 poll_max=30
+verify_tries=5
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 bak="$cf.bak-$ts"
 work=$(mktemp -d "${TMPDIR:-/tmp}/apply-influx-alias.XXXXXX") ||
@@ -234,6 +271,31 @@ if not missing or len(missing) != len(sources) or any(not k or not v for k, v in
     sys.exit(1)
 json.dump(expected, sys.stdout)
 ' <"$template" >"$work/expected.json" || preflight_fail 'could not parse datasource names and UIDs with PyYAML'
+# One list for every check (preflight and post-restart): the template's UIDs.
+mapfile -t datasource_uids < <(python3 -I -c '
+import json
+import sys
+
+for uid in json.load(sys.stdin).values():
+    print(uid)
+' <"$work/expected.json") || preflight_fail 'could not read datasource UIDs from the template manifest'
+((${#datasource_uids[@]} > 0)) || preflight_fail 'the template manifest lists no datasource UID'
+for ds_uid in "${datasource_uids[@]}"; do
+    _grafana_uid_ok "$ds_uid" || preflight_fail 'a datasource UID in the template is outside the allowed charset'
+done
+# Prove the verification method works before anything changes. The query may
+# fail at a datasource level now (the live address can be wrong), but the
+# endpoint must answer, and the token must be valid and able to read both.
+printf '%s\n' 'Preflight: checking the Grafana verification token and query path.'
+grafana_token_check >/dev/null ||
+    preflight_fail 'GRAFANA_VERIFY_TOKEN was refused by GET /api/user (need a valid Viewer token)'
+for ds_uid in "${datasource_uids[@]}"; do
+    grafana_datasource_url "$ds_uid" >/dev/null 2>&1 ||
+        preflight_fail "the token cannot read datasource '$ds_uid' through the Grafana API"
+    probe=$(grafana_datasource_query_check "$ds_uid") || true
+    [[ $probe =~ ^status=(200|400)\ class=(ok|empty|query_error)\ rows= ]] ||
+        preflight_fail "the Grafana query endpoint did not answer usefully for '$ds_uid' ($probe)"
+done
 printf '%s\n' 'Preflight passed.'
 touched=0   # 1 once the live compose file may differ from the backup
 recreated=0 # 1 once the recreate was started
@@ -507,40 +569,14 @@ check_grafana_logs() {
     awk -v failure="$failure" -v context="$context" '
         { line = tolower($0) }
         line ~ failure && line ~ context { exit 1 }
-    ' "$work/grafana.log" || return 1
-    if [[ $2 == apply ]]; then
-        python3 - "$work/expected.json" "$work/grafana.log" <<'PYTHON' || return $?
-import json
-import shlex
-import sys
-
-messages = {"inserting datasource from configuration", "updating datasource from configuration"}
-with open(sys.argv[1], encoding="utf-8") as manifest:
-    expected = json.load(manifest)
-missing = set(expected.values())
-with open(sys.argv[2], encoding="utf-8") as logs:
-    for line in logs:
-        try:
-            if line.lstrip().startswith("{"):
-                fields = json.loads(line)
-            else:
-                fields = dict(token.split("=", 1) for token in shlex.split(line) if "=" in token)
-        except ValueError:
-            continue
-        if fields.get("logger") != "provisioning.datasources" or fields.get("msg") not in messages:
-            continue
-        if "uid" in fields:
-            missing.discard(fields["uid"])
-sys.exit(2 if missing else 0)
-PYTHON
-    fi
+    ' "$work/grafana.log"
 }
 
 restart_grafana() {
-    local i since inside
+    local i inside
     locked_remote "$1" 'timeout -k 5 150 docker restart "$1"' "'$grafana'" 180 >/dev/null || return 1
-    since=$(remote "docker inspect -f '{{.State.StartedAt}}' '$grafana'") || return 1
-    [[ $since =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]] || return 1
+    grafana_since=$(remote "docker inspect -f '{{.State.StartedAt}}' '$grafana'") || return 1
+    [[ $grafana_since =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]] || return 1
     if [[ $1 == apply ]]; then
         inside=$(remote "docker exec '$grafana' sha256sum '$ds_dest/alerting-influx.yml'") || return 1
         [[ ${inside%% *} == "$ds_installed" ]] || return 1
@@ -548,17 +584,54 @@ restart_grafana() {
     for ((i = 0; i < poll_max; i++)); do
         if remote "docker exec '$grafana' wget -q -T 3 -O - http://localhost:3000/api/health" >"$work/health" 2>/dev/null &&
             grep -Eq '"database"[[:space:]]*:[[:space:]]*"ok"' "$work/health"; then
-            if check_grafana_logs "$since" "$1"; then
-                return 0
-            elif [[ $? != 2 ]]; then
+            check_grafana_logs "$grafana_since" || {
                 printf '%s\n' 'Grafana log check failed after restart.' >&2
                 return 1
-            fi
+            }
+            return 0
         fi
         sleep "$poll_sleep"
     done
-    printf '%s\n' 'Grafana health or datasource provisioning timed out.' >&2
+    printf '%s\n' 'Grafana health timed out.' >&2
     return 1
+}
+
+# After the restart: every alert datasource must carry the alias url and answer
+# a real query. Bounded retry; prints only status, class and row counts.
+verify_datasources() {
+    local attempt ds_uid url summary failed
+    for ((attempt = 1; attempt <= verify_tries; attempt++)); do
+        failed=0
+        for ds_uid in "${datasource_uids[@]}"; do
+            url=$(grafana_datasource_url "$ds_uid" 2>/dev/null) || url=''
+            if [[ $url != "$expected_url" ]]; then
+                printf 'Datasource %s url check failed (attempt %d of %d).\n' "$ds_uid" "$attempt" "$verify_tries" >&2
+                failed=1
+                continue
+            fi
+            if summary=$(grafana_datasource_query_check "$ds_uid"); then
+                printf 'Datasource %s query ok (%s).\n' "$ds_uid" "$summary"
+            else
+                printf 'Datasource %s query failed (%s) (attempt %d of %d).\n' "$ds_uid" "$summary" "$attempt" "$verify_tries" >&2
+                failed=1
+            fi
+        done
+        ((failed == 0)) && return 0
+        ((attempt == verify_tries)) || sleep "$poll_sleep"
+    done
+    printf '%s\n' 'Datasource url or query verification failed.' >&2
+    return 1
+}
+
+# Final scan after the queries succeeded: wait a bounded time for alert rule
+# evaluation cycles, then reject any provisioning or evaluation error logged
+# since the restart.
+rescan_grafana_logs() {
+    sleep "$observe_wait"
+    check_grafana_logs "$grafana_since" || {
+        printf '%s\n' 'Grafana log check failed after the datasource queries.' >&2
+        return 1
+    }
 }
 
 rollback_failed() {
@@ -651,6 +724,8 @@ ds_installed=$(datasource_state) && [[ $ds_installed != NONE ]] ||
 
 printf '%s\n' 'Step 5: restarting Grafana and checking health and logs.'
 restart_grafana apply || rollback 'Grafana verification failed'
+verify_datasources || rollback 'Grafana datasource query verification failed'
+rescan_grafana_logs || rollback 'Grafana reported errors after the datasource queries'
 cleanup_snapshot finish || {
     printf 'Apply verified but could not remove snapshot %s\n' "$ds_snapshot" >&2
     exit 1
