@@ -1028,7 +1028,11 @@ bash scripts/live-deploy/apply-influx-alias.sh --apply \
    1`) to answer HTTP 200 with no per-query error and at least one row. It
    tries up to 5 times with `APPLY_POLL_SLEEP` between rounds. Any failure
    triggers the rollback below. Output shows only the HTTP status, an error
-   class and a row count, never a response body.
+   class and a row count, never a response body. After the queries succeed,
+   the tool waits `APPLY_OBSERVE_WAIT` seconds (0 through 60, default 15) so
+   alert rules can run an evaluation cycle, then scans the Grafana logs since
+   the restart a second time. Any provisioning or rule evaluation error there
+   also triggers the rollback.
 
 #### Verification token
 
@@ -1041,6 +1045,11 @@ of the one command, never into a file, an argument or shell history:
 GRAFANA_VERIFY_TOKEN="$(your-secret-manager-read grafana-viewer-token)" \
   bash scripts/live-deploy/apply-influx-alias.sh --apply ...
 ```
+
+The operator step is unchanged. At its very start the tool moves the token
+into a private, non-exported shell variable, unsets `GRAFANA_VERIFY_TOKEN` and
+disables core dumps (`ulimit -c 0`), so no `timeout`, `ssh` or `python3` child
+process inherits it in its environment.
 
 The tool sends it only on SSH stdin as one `Authorization` header line read by
 `curl -H @-` inside the Grafana container. It is never in a command line, a

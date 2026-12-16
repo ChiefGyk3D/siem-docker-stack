@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -22,6 +23,8 @@ OLD = "a" * 64
 NEW = "c" * 64
 OTHER = "b" * 64
 ALIAS = "siem-influxdb"
+REAL_TIMEOUT = shutil.which("timeout")
+REAL_PYTHON3 = shutil.which("python3")
 
 TEMPLATE = ROOT / "docker/grafana/provisioning/datasources/alerting-influx.yml"
 RENDERED = TEMPLATE.read_text().replace("$INFLUXDB_ALERTING_URL", f"http://{ALIAS}:8086")
@@ -44,6 +47,7 @@ FAKE_SSH = r"""#!/usr/bin/env bash
 umask 022
 cmd=${@: -1}
 echo "$cmd" >> "$FAKE_LOG/ssh"
+/usr/bin/env >> "$FAKE_LOG/env.ssh"
 lock=$FAKE_LOG/lock
 cmd=${cmd//\/run\/siem-influx-alias.lock/$lock}
 if [[ $SCENARIO == swap_backup && $cmd == *"cp -p"* ||
@@ -104,6 +108,7 @@ fi
 
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 echo "$*" >> "$FAKE_LOG/docker"
+/usr/bin/env >> "$FAKE_LOG/env.docker"
 cf="$COMPOSE_FILE"
 if [[ $1 == compose ]]; then
     [[ $2 == -f && $PWD/$3 == "$cf" ]] || exit 98
@@ -171,6 +176,14 @@ case "$1 $2" in
             provisioning*) echo 'logger=provisioning.datasources level=error msg="Unable to provision"' >&2 ;;
             evaluation) echo 'logger=ngalert.scheduler level=error msg="Failed to evaluate rule"' ;;
             logs_fail) exit 1 ;;
+            eval_after_queries)
+                # The first scan (right after the restart) is clean; the
+                # alert rule error is logged only by the later scan.
+                n=$(( $(cat "$FAKE_LOG/logs_count" 2>/dev/null || echo 0) + 1 ))
+                echo "$n" > "$FAKE_LOG/logs_count"
+                if (( n >= 2 )); then
+                    echo 'logger=ngalert.scheduler level=error msg="Failed to evaluate rule"'
+                fi ;;
         esac
     fi
     # Grafana 12.4 logs the provisioning update at debug level only, so the
@@ -290,7 +303,13 @@ if [[ $* == *bak-snapshot-* ]]; then
 fi
 exec /bin/rm "$@"
 """
+    dumper = """#!/bin/sh
+/usr/bin/env >> "$FAKE_LOG/env.%s"
+exec %s "$@"
+"""
     for name, body in (("rm", remove), ("mv", move), ("ssh", FAKE_SSH), ("docker", FAKE_DOCKER), ("cp", FAKE_CP),
+                       ("timeout", dumper % ("timeout", REAL_TIMEOUT)),
+                       ("python3", dumper % ("python3", REAL_PYTHON3)),
                        ("sleep", "#!/bin/sh\nexit 0\n")):
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
@@ -343,9 +362,9 @@ def test_happy_path_applies_alias_then_datasource(tmp_path):
     assert backup.read_text() == ORIGINAL
     assert (tmp_path / "log/snapshots").read_text() == RENDERED
     assert "getent hosts" in docker[docker.index("restart grafana") - 1]
-    assert "sha256sum" in docker[-3]
-    assert "/api/health" in docker[-2]
-    assert docker[-1] == "logs --since 2026-01-01T00:00:01Z grafana"
+    assert "sha256sum" in docker[-4]
+    assert "/api/health" in docker[-3]
+    assert docker[-2] == docker[-1] == "logs --since 2026-01-01T00:00:01Z grafana"
     assert "ROLLED BACK" not in result.stdout + result.stderr
     live = (comp / "docker-compose.yml").read_text()
     assert ALIAS in live
@@ -733,3 +752,40 @@ def test_rollback_restores_snapshot_metadata(tmp_path, scenario):
     st = ds.stat()
     assert st.st_mode & 0o7777 == 0o640
     assert (st.st_uid, st.st_gid) == ((65534, 65534) if os.geteuid() == 0 else (os.geteuid(), os.getegid()))
+
+
+def test_evaluation_error_after_the_queries_rolls_back(tmp_path):
+    # Health and the first log scan are clean and every query succeeds, but a
+    # rule evaluation error shows up in the later scan.
+    result, comp, docker = run(tmp_path, "eval_after_queries")
+    assert result.returncode == 1 and "ROLLED BACK" in result.stderr, result.stderr
+    assert "query ok" in result.stdout
+    assert "Compose alias and Grafana datasource applied and verified." not in result.stdout
+    assert (comp / "docker-compose.yml").read_text() == COMPOSE
+    assert (tmp_path / "datasources/alerting-influx.yml").read_text() == ORIGINAL
+    assert docker.count("restart grafana") == 2
+    assert (tmp_path / "log/logs_count").read_text().strip() == "2"
+
+
+def test_clean_logs_after_the_queries_still_succeed(tmp_path):
+    result, _, docker = run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert sum(c.startswith("logs --since") for c in docker) == 2
+    assert "ROLLED BACK" not in result.stderr
+
+
+def test_observe_wait_is_bounded_and_validated(tmp_path):
+    result, _, _ = run(tmp_path, APPLY_OBSERVE_WAIT="61")
+    assert result.returncode == 1 and "Invalid APPLY_OBSERVE_WAIT" in result.stderr
+
+
+def test_token_is_not_in_any_child_environment(tmp_path):
+    result, _, _ = run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    dumps = sorted((tmp_path / "log").glob("env.*"))
+    assert {d.name for d in dumps} >= {"env.ssh", "env.docker", "env.timeout", "env.python3"}
+    for dump in dumps:
+        text = dump.read_text()
+        assert text.strip(), dump.name
+        assert "GRAFANA_VERIFY_TOKEN" not in text, dump.name
+        assert gf.TOKEN not in text, dump.name

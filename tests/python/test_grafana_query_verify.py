@@ -25,6 +25,8 @@ os.execv(sys.executable, [sys.executable, os.environ['FAKE_GRAFANA'], *words[ind
 DRIVER = """set -euo pipefail
 grafana=grafana REMOTE_TIMEOUT=30 host=user@example key=/example/key
 remote() { timeout "${2:-$REMOTE_TIMEOUT}" ssh -i "$key" -o BatchMode=yes -- "$host" "$1"; }
+grafana_token_private=${GRAFANA_VERIFY_TOKEN-}
+unset GRAFANA_VERIFY_TOKEN
 source "$LIB"
 "$@"
 """

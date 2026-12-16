@@ -3,14 +3,16 @@
 #
 # Sourced by apply-influx-alias.sh, which provides: remote (ssh helper),
 # $grafana (container name) and $REMOTE_TIMEOUT. The Viewer service account
-# token comes from the operator environment variable GRAFANA_VERIFY_TOKEN.
+# token comes from the operator environment variable GRAFANA_VERIFY_TOKEN; the
+# caller moves it into the non-exported shell variable grafana_token_private
+# before any subprocess, and this library reads only that private variable.
 # It travels only on ssh stdin as one header line read by `curl -H @-` inside
 # the Grafana container. It is never in argv, never printed, and never part
 # of an error message. The raw response is parsed by python3 -I and only the
 # status, an error class and a row count are printed.
 
 _grafana_token_ok() {
-    [[ -n ${GRAFANA_VERIFY_TOKEN-} && ${GRAFANA_VERIFY_TOKEN} =~ ^[A-Za-z0-9_.=-]{8,512}$ ]]
+    [[ -n ${grafana_token_private-} && ${grafana_token_private} =~ ^[A-Za-z0-9_.=-]{8,512}$ ]]
 }
 
 _grafana_uid_ok() {
@@ -93,7 +95,7 @@ _grafana_call() {
         cmd+=" -H 'Content-Type: application/json' --data-raw '$body'"
     fi
     cmd+=" 'http://localhost:3000$path'"
-    if ! raw=$(printf 'Authorization: Bearer %s\n' "$GRAFANA_VERIFY_TOKEN" | remote "$cmd" 2>/dev/null); then
+    if ! raw=$(printf 'Authorization: Bearer %s\n' "$grafana_token_private" | remote "$cmd" 2>/dev/null); then
         if [[ $mode == url ]]; then
             printf '%s\n' 'status=0 class=transport rows=0' >&2
         else
